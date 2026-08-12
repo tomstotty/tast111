@@ -12,6 +12,11 @@
 - 对 Harness 仓库和作业仓库可用的 GitHub SSH key 与 `known_hosts`；
 - 一份干净的交付 Excel 模板。
 
+当前模型兼容目录固定支持 `codex-cli 0.147.0`，Linux 可执行文件 SHA-256 为
+`cb0a15567e9a60a5820d54b0f6ae86d504dc3805c1eab21a47f70e3eb7b73a40`。安装器会在创建
+runtime 前同时核对版本和哈希，不接受 PATH 中的其他 Codex 包装器或版本。若 Codex 安装在
+WSL 用户目录，应先 `source ~/.bashrc`，并通过 `--codex-bin` 显式传入实际 Linux launcher。
+
 运行用户必须能直接执行 `docker version`。运行根、SQLite 状态库和 Task capsule 必须位于
 Linux 本地文件系统，例如 WSL2 的 `/home` 所在 ext4；不能放在 9p、DrvFS、NTFS、NFS、
 CIFS、FUSE、overlay 或 WSL 的 `/mnt` 下。安装和每次启动都会用 `findmnt` 检查运行根与

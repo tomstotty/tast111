@@ -238,6 +238,39 @@ go_bin=$(resolve_existing_file go "$go_root/bin/go")
 bwrap --version >/dev/null 2>&1 || die "bubblewrap version probe failed"
 docker version >/dev/null 2>&1 || die "Docker daemon is unavailable to the installing user"
 
+"$python_bin" - "$engine_root/config/default.json" "$codex_bin" <<'PY' \
+  || die "Codex CLI does not match the pinned model-compatibility catalog"
+import hashlib
+import json
+from pathlib import Path
+import re
+import subprocess
+import sys
+
+config_path = Path(sys.argv[1])
+codex_path = Path(sys.argv[2])
+try:
+    config = json.loads(config_path.read_text(encoding="utf-8"))
+    policy = config["model_metadata_policy"]
+    expected_sha = policy["codex_sha256"]
+    expected_version = policy["codex_version"]
+except (OSError, KeyError, TypeError, json.JSONDecodeError) as exc:
+    raise SystemExit(f"invalid model compatibility policy: {exc}") from exc
+if not isinstance(expected_sha, str) or not re.fullmatch(r"[0-9a-f]{64}", expected_sha):
+    raise SystemExit("model_metadata_policy.codex_sha256 is invalid")
+if not isinstance(expected_version, str) or not expected_version.strip():
+    raise SystemExit("model_metadata_policy.codex_version is invalid")
+actual_sha = hashlib.sha256(codex_path.read_bytes()).hexdigest()
+actual_version = subprocess.check_output(
+    [str(codex_path), "--version"], text=True, stderr=subprocess.STDOUT
+).strip()
+if actual_sha != expected_sha or actual_version != expected_version:
+    raise SystemExit(
+        "Codex CLI compatibility mismatch: "
+        f"expected {expected_version} {expected_sha}, got {actual_version} {actual_sha}"
+    )
+PY
+
 node_modules=
 if [[ -n $node_modules_requested ]]; then
   [[ -d $node_modules_requested ]] || die "--node-modules must resolve to a directory"

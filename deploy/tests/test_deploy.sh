@@ -25,7 +25,7 @@ delivery=$test_root/delivery
 template=$test_root/template.xlsx
 fakebin=$test_root/fakebin
 go_root=$test_root/go
-mkdir -p -- "$harness/deploy" "$harness/engine/ops" "$harness/engine/tools" "$fakebin" "$go_root/bin"
+mkdir -p -- "$harness/deploy" "$harness/engine/config" "$harness/engine/ops" "$harness/engine/tools" "$fakebin" "$go_root/bin"
 cp -- "$(dirname -- "${BASH_SOURCE[0]}")/../install.sh" "$harness/deploy/install.sh"
 cp -- "$(dirname -- "${BASH_SOURCE[0]}")/../run-slot.sh" "$harness/deploy/run-slot.sh"
 chmod 700 "$harness/deploy/install.sh" "$harness/deploy/run-slot.sh"
@@ -129,6 +129,22 @@ printf '%s\n' 'fake tool'
 SH
   chmod 700 "$fakebin/$tool"
 done
+
+python3 - "$fakebin/codex" "$harness/engine/config/default.json" <<'PY'
+import hashlib
+import json
+from pathlib import Path
+import sys
+
+codex = Path(sys.argv[1])
+config = {
+    "model_metadata_policy": {
+        "codex_version": "fake tool",
+        "codex_sha256": hashlib.sha256(codex.read_bytes()).hexdigest(),
+    }
+}
+Path(sys.argv[2]).write_text(json.dumps(config) + "\n", encoding="utf-8")
+PY
 
 cat >"$fakebin/findmnt" <<'SH'
 #!/usr/bin/env sh

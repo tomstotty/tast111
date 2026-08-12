@@ -33,6 +33,8 @@ docs/         项目需求说明
 
 服务器先准备 Bash、Python 3、Git、Docker、bubblewrap、Codex CLI、Go、ripgrep、
 Node.js、GitHub SSH 访问以及交付模板。安装器不会执行 `sudo`，也不会自动安装系统包。
+当前模型兼容目录要求 `codex-cli 0.147.0` 及其已固定的 Linux 可执行文件 SHA-256；安装器会
+在创建 runtime 前进行核验。
 
 ```bash
 git clone git@github.com:Hulalalalalalalalalalala/go_harness.git /tmp/go_harness-bootstrap
