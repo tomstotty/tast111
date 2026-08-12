@@ -23,8 +23,10 @@ Usage:
     [--node-bin FILE] \
     [--node-modules DIR]
 
-Installs or fast-forwards the Harness checkout, creates an external runtime,
-renders five slot launchers by default, and runs the offline deployment checks.
+Installs the Harness checkout and, when invoked from a separate bootstrap
+checkout, fast-forwards an existing target checkout. It creates an external
+runtime, renders five slot launchers by default, and runs the offline deployment
+checks.
 The relay credential is never read or written by this installer.
 EOF
 }
@@ -453,7 +455,7 @@ export PATH
 "$engine_root/ops/deploy.sh" status --config "$runtime_root/config/deployment.json"
 
 if [[ -z $node_modules ]]; then
-  printf '%s\n' 'warning: @oai/artifact-tool was not configured; export requires --node-modules on a later install run.' >&2
+  printf '%s\n' 'warning: @oai/artifact-tool was not configured; workbook export is disabled for this runtime. Configure --node-modules on the first install, or reinstall with a new empty --runtime-root.' >&2
 fi
 printf 'Harness installed at %s\nRuntime initialized at %s\nSlot launchers: %s/bin/run-slot-01 .. run-slot-%02d\n' \
   "$install_root" "$runtime_root" "$runtime_root" "$slots"

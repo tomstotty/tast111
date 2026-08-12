@@ -58,9 +58,13 @@ git clone git@github.com:Hulalalalalalalalalalala/go_harness.git /tmp/go_harness
 秘密管理服务注入：
 
 ```bash
+# secret-manager 是占位名，请替换成服务器实际使用的秘密管理器。
 secret-manager exec --env SUPER_RELAY_KEY -- \
   /srv/go-harness-runtime/bin/run-slot-01 worker --limit 1 --live
 ```
+
+正式导出依赖 `@oai/artifact-tool`，因此生产部署应在第一次安装时正确提供
+`--node-modules`；运行配置被绑定后不能在原 runtime 中补配。
 
 部署参数、更新、安全边界和依赖说明见 [deploy/README.md](deploy/README.md)。核心流水线
 命令与证据结构见 [engine/README.md](engine/README.md)。

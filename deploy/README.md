@@ -62,9 +62,13 @@ CIFS、FUSE、overlay 或 WSL 的 `/mnt` 下。安装和每次启动都会用 `f
 复制到上述受管配置目录，运行配置只引用稳定副本，因此安装完成后可以删除临时 bootstrap
 checkout，不会让正式导出丢失模板。
 
+正式生产必须在第一次安装时提供包含 `@oai/artifact-tool` 的 `--node-modules`。运行 marker
+会绑定工具配置；如果首次遗漏，不能在原运行目录中直接补配，应改用一个新的空
+`--runtime-root` 重新安装。
+
 ## 启动 slot
 
-Relay key 只在启动进程时注入，例如由 systemd `LoadCredential`、容器 secret 或受限的外部环境文件提供：
+Relay key 只在启动进程时注入，例如由 systemd `LoadCredential`、容器 secret 或受限的外部环境文件提供。下列 `secret-manager` 只是接口示意，需替换成服务器实际使用的秘密管理器：
 
 ```bash
 secret-manager exec --env SUPER_RELAY_KEY -- \
@@ -78,7 +82,9 @@ secret-manager exec --env SUPER_RELAY_KEY -- \
 ## 五个控制会话
 
 五个主控制会话都以 `/opt/go_harness/engine` 作为项目目录，使项目内的主控制、出题、
-轨迹审查和验收 Skill 可被加载。每个会话固定绑定一个不同的启动器，不能在会话中换 slot：
+轨迹审查和验收 Skill 可被加载。部署器会创建五个相互隔离的启动器；启动后必须按控制规范
+让每个会话始终使用一个不同的 slot，不能在会话中换 slot。会话身份由控制流程维护，不由
+启动脚本识别：
 
 ```text
 会话 1 -> /srv/go-harness-runtime/bin/run-slot-01
@@ -88,7 +94,18 @@ secret-manager exec --env SUPER_RELAY_KEY -- \
 会话 5 -> /srv/go-harness-runtime/bin/run-slot-05
 ```
 
-为仓库搜索预先登记候选 URL 后，每个会话首先原子领取一个不同的仓库；租约文件自动写到
+先把搜索得到的候选仓库登记到共享 catalog；登记操作不调用模型，也不领取仓库：
+
+```bash
+RUN=/srv/go-harness-runtime/bin
+"$RUN/run-slot-01" repository-campaign register https://github.com/owner/repo1
+"$RUN/run-slot-01" repository-campaign register https://github.com/owner/repo2
+"$RUN/run-slot-01" repository-campaign register https://github.com/owner/repo3
+"$RUN/run-slot-01" repository-campaign register https://github.com/owner/repo4
+"$RUN/run-slot-01" repository-campaign register https://github.com/owner/repo5
+```
+
+登记至少五个可用仓库后，每个会话首先原子领取一个不同的仓库；租约文件自动写到
 共享 control 下的 slot 专属文件，另一会话领取同一仓库会失败：
 
 ```bash
@@ -122,7 +139,10 @@ secret-manager exec --env SUPER_RELAY_KEY -- \
 
 ## 检查与更新
 
-安装过程中已依次执行部署 `preflight`、`init` 和 `status`，这些步骤不会调用模型。更新代码时重新运行同一条安装命令；目标 checkout 有本地修改、远端不匹配或无法 fast-forward 时会停止。
+安装过程中已依次执行部署 `preflight`、`init` 和 `status`，这些步骤不会调用模型。更新时应从
+新建的独立 bootstrap checkout 运行同一条安装命令；安装器会检查目标 checkout 的本地修改、
+远端和 fast-forward 条件。不要从 `--install-root` 本身执行更新：这种调用把当前 checkout 当作
+指定版本使用，不会主动 fetch。
 
 查看启动参数而不运行任务：
 
