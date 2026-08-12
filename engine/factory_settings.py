@@ -77,8 +77,8 @@ class ConcurrencySettings:
     controller_slots: int = 5
     task_agent_slots: int = 5
     docker_slots: int = 5
-    task_agent_launch_cooldown_seconds: int = 20
-    relay_request_interval_seconds: int = 120
+    task_agent_launch_cooldown_seconds: int = 0
+    relay_request_interval_seconds: int = 0
     job_lease_seconds: int = 180
     job_heartbeat_seconds: int = 30
 
@@ -265,6 +265,18 @@ def _bounded_positive_int(value: Any, field: str, default: int, maximum: int) ->
         raise SettingsError(f"{field} 必须是正整数") from exc
     if parsed < 1 or parsed > maximum:
         raise SettingsError(f"{field} 必须在 1 到 {maximum} 之间")
+    return parsed
+
+
+def _bounded_nonnegative_int(value: Any, field: str, default: int, maximum: int) -> int:
+    if value is None or value == "":
+        return default
+    try:
+        parsed = int(value)
+    except (TypeError, ValueError) as exc:
+        raise SettingsError(f"{field} 必须是非负整数") from exc
+    if parsed < 0 or parsed > maximum:
+        raise SettingsError(f"{field} 必须在 0 到 {maximum} 之间")
     return parsed
 
 
@@ -455,22 +467,23 @@ def load_settings(
         "concurrency.docker_slots",
         5,
     )
-    task_agent_launch_cooldown_seconds = _positive_int(
+    task_agent_launch_cooldown_seconds = _bounded_nonnegative_int(
         environment.get(
             "GO_FACTORY_TASK_AGENT_LAUNCH_COOLDOWN_SECONDS",
             concurrency_raw.get("task_agent_launch_cooldown_seconds"),
         ),
         "concurrency.task_agent_launch_cooldown_seconds",
-        20,
+        0,
+        3600,
     )
-    relay_request_interval_seconds = _bounded_positive_int(
+    relay_request_interval_seconds = _bounded_nonnegative_int(
         environment.get(
             "GO_FACTORY_RELAY_REQUEST_INTERVAL_SECONDS",
             concurrency_raw.get("relay_request_interval_seconds"),
         ),
         "concurrency.relay_request_interval_seconds",
+        0,
         120,
-        3600,
     )
     job_lease_seconds = _positive_int(
         environment.get("GO_FACTORY_JOB_LEASE_SECONDS", concurrency_raw.get("job_lease_seconds")),

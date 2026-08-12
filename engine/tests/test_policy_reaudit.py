@@ -1,11 +1,78 @@
 from __future__ import annotations
 
+import hashlib
 import tempfile
 import unittest
 from pathlib import Path
 from unittest import mock
 
 import factory
+
+
+def manifest(sample_id: str) -> dict:
+    return {
+        "sample_id": sample_id,
+        "bug_id": f"bug-{sample_id}",
+        "task_type": "bugfix",
+        "bug_category": "error",
+        "source": {
+            "repo": "https://github.com/example/policy-reaudit-fixture",
+            "base_commit": "1" * 40,
+            "fix_commit": "2" * 40,
+            "license_confirmed": True,
+            "not_from_benchmark": True,
+        },
+        "go_version": {
+            "toolchain": "1.22.12",
+            "go_mod": "1.22",
+            "gotooolchain": "local",
+        },
+        "reproduction": {
+            "verify_cmds": ["go test ./... -count=1"],
+            "unit_test_cmds": ["go test ./... -run '^TestUnit$' -count=1"],
+            "integration_test_cmds": [
+                "go test ./... -run '^TestIntegration$' -count=1"
+            ],
+            "regression_cmds": ["go test ./... -count=1"],
+            "repeat": 20,
+            "expected": "deterministic",
+        },
+        "runner": {
+            "type": "docker",
+            "image": "golang:1.22.12",
+            "network": "none",
+        },
+        "user_query": "错误返回路径会丢失上游失败信息，请修复该行为并保持正常路径不变。",
+        "gold_root_cause": {
+            "file": "x.go",
+            "symbol": "Run",
+            "mechanism": "错误链在返回时被截断",
+            "evidence": ["修复提交恢复了完整错误链"],
+        },
+        "success_criteria": ["目标测试通过", "单元、集成和回归测试通过"],
+        "generator": {"model": "provider/model", "reasoning_effort": "high"},
+    }
+
+
+def write_prepared_manifest_binding(data: dict) -> None:
+    state = factory.sample_state(data)
+    factory.write_json(state / "manifest.json", data)
+    factory.write_json(
+        state / "prepared.json",
+        {
+            "manifest_sha256": factory.manifest_fingerprint(data),
+            "preparation_sha256": factory.preparation_fingerprint(data),
+            "prompt_sha256": hashlib.sha256(
+                factory.agent_prompt(data).encode("utf-8")
+            ).hexdigest(),
+            "public_test_paths": [],
+            "public_test_patch_sha256": None,
+            "source_provenance": {
+                "public_test_patch": None,
+                "public_test_patch_sha256": None,
+            },
+        },
+    )
 
 
 class PolicyReauditTests(unittest.TestCase):
@@ -17,7 +84,13 @@ class PolicyReauditTests(unittest.TestCase):
         self.sample_id = "bugfix-policy-reaudit-001"
         self.run_dir = self.runs / self.sample_id / "run-001"
         self.run_dir.mkdir(parents=True)
-        self.data = {"sample_id": self.sample_id}
+        self.data = manifest(self.sample_id)
+        old_state = factory.STATE
+        factory.STATE = self.state
+        try:
+            write_prepared_manifest_binding(self.data)
+        finally:
+            factory.STATE = old_state
         self.operation_path = (
             self.state / "operations" / self.sample_id / "op-rejected" / "operation.json"
         )
@@ -198,6 +271,8 @@ class PolicyReauditTests(unittest.TestCase):
             return None
 
         with (
+            mock.patch.object(factory, "STATE", self.state),
+            mock.patch.object(factory, "RUNS", self.runs),
             mock.patch.object(factory, "ensure_slot_clean_before_next_sample"),
             mock.patch.object(factory, "operation_paths", return_value=(operation_path, operation)),
             mock.patch.object(factory, "completed_stage_result", side_effect=completed),

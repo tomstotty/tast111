@@ -722,6 +722,95 @@ class SyntheticRun:
         self.bind_current_run_to_authorization_baseline(evidence["baseline_tree_sha256"])
         return prior
 
+    def add_indeterminate_rejected_run(
+        self,
+        *,
+        run_id: str = "run-indeterminate",
+        leave_unattested_trajectory: bool = False,
+    ) -> Path:
+        """Seal a claimed run whose raw outputs cannot be attested."""
+        prior = self.run_dir.parent / run_id
+        prior.mkdir()
+        launch = dict(factory.task_agent_launch(self.data["sample_id"], self.run_id) or {})
+        launch.update({
+            "run_id": run_id,
+            "status": "launch_committed",
+            "committed_at": "2026-08-11T23:20:00+00:00",
+            "started_at": None,
+            "finished_at": None,
+            "returncode": None,
+            "timed_out": 0,
+            "error": None,
+        })
+        connection = factory.queue_connection()
+        try:
+            columns = tuple(launch)
+            connection.execute(
+                f"INSERT INTO task_agent_launches({', '.join(columns)}) "
+                f"VALUES ({', '.join('?' for _ in columns)})",
+                tuple(launch[column] for column in columns),
+            )
+            connection.commit()
+        finally:
+            connection.close()
+        factory.write_json(prior / "task-agent-launch.json", launch)
+        (prior / "agent-prompt.txt").write_text(self.prompt + "\n", encoding="utf-8")
+        (prior / factory.TASK_STDOUT_EVENTS_NAME).write_text(
+            json.dumps({"type": "thread.started", "thread_id": PRIOR_SESSION_ID}) + "\n",
+            encoding="utf-8",
+        )
+        if leave_unattested_trajectory:
+            (prior / "trajectory.jsonl").write_text(
+                json.dumps({"type": "untrusted-partial"}) + "\n",
+                encoding="utf-8",
+            )
+        metadata = {
+            "sample_id": self.data["sample_id"],
+            "run_id": run_id,
+            "status": "prepared",
+            "input_manifest_sha256": launch["manifest_sha256"],
+            "preparation_sha256": factory.preparation_fingerprint(self.data),
+            "prompt_sha256": launch["prompt_sha256"],
+            "workspace_manifest_before_sha256": launch["workspace_before_sha256"],
+            "workspace_opacity": {
+                "base_manifest_sha256": launch["workspace_before_sha256"],
+                "workspace_manifest_sha256": launch["workspace_before_sha256"],
+            },
+        }
+        factory.write_json(prior / "run.json", metadata)
+        factory.write_phase_artifact(
+            prior / "task-agent-prepare.json",
+            flow="pipeline",
+            stage="task-agent-prepare",
+            status="completed",
+            started_at="2026-08-11T23:20:00+00:00",
+            finished_at="2026-08-11T23:20:01+00:00",
+        )
+        gate = factory.finalize_task_agent_indeterminate_abandonment(
+            self.data,
+            prior,
+            metadata,
+            {"code": "raw_output_identity_mismatch", "detail": "raw output is unattested"},
+        )
+        if gate.get("decision") != "rejected":
+            raise AssertionError(gate)
+
+        self.freeze_history_state()
+        evidence = factory.rejected_run_rerun_evidence(
+            self.data, prior, require_latest=False
+        )
+        factory.write_json(
+            self.run_dir / "rejected-rerun-authorization.json",
+            {
+                **evidence,
+                "new_run_id": self.run_id,
+                "authorized_at": "2026-08-11T23:21:00+00:00",
+                "mode": "controller_explicit_fresh_run_after_rejected_gate",
+            },
+        )
+        self.bind_current_run_to_authorization_baseline(evidence["baseline_tree_sha256"])
+        return prior
+
 
 class ArchitectureBoundaryTests(unittest.TestCase):
     def test_only_execute_task_agent_calls_model_runner(self) -> None:
@@ -947,17 +1036,20 @@ class TrajectoryAuditTests(unittest.TestCase):
 
     def test_trajectory_audit_policy_maps_legacy_and_current_semantics(self) -> None:
         legacy = factory.trajectory_audit_policy_descriptor(1)
-        current = factory.trajectory_audit_policy_descriptor(2)
+        intermediate = factory.trajectory_audit_policy_descriptor(2)
+        current = factory.trajectory_audit_policy_descriptor(3)
 
         self.assertEqual("fatal", legacy["wrapped_test_command_severity"])
         self.assertEqual("fatal", legacy["masked_test_failure_severity"])
         self.assertFalse(legacy["protected_verification_supplements_postchange_test"])
-        self.assertEqual("warning", current["wrapped_test_command_severity"])
-        self.assertEqual("warning", current["masked_test_failure_severity"])
-        self.assertTrue(current["protected_verification_supplements_postchange_test"])
+        self.assertEqual("warning", intermediate["wrapped_test_command_severity"])
+        self.assertEqual("warning", intermediate["masked_test_failure_severity"])
+        self.assertTrue(intermediate["protected_verification_supplements_postchange_test"])
+        self.assertEqual("warning", current["repeated_source_edit_severity"])
+        self.assertEqual("recorded_nonnegative", current["relay_interval_binding"])
         self.assertNotEqual(
             factory.trajectory_audit_policy_sha256(1),
-            factory.trajectory_audit_policy_sha256(2),
+            factory.trajectory_audit_policy_sha256(3),
         )
         self.assertEqual(
             factory.TRAJECTORY_AUDIT_POLICY_SHA256,
@@ -968,10 +1060,10 @@ class TrajectoryAuditTests(unittest.TestCase):
             factory.TRAJECTORY_AUDIT_POLICY_SHA256_BY_VERSION[1],
         )
 
-    def test_current_gate_rejects_unconfigured_relay_request_interval(self) -> None:
+    def test_current_gate_rejects_invalid_relay_request_interval(self) -> None:
         broker_path = self.run.run_dir / "relay-broker-attestation.json"
         broker = factory.load_json(broker_path)
-        broker["request_interval_seconds"] = 19
+        broker["request_interval_seconds"] = -1
         factory.write_json(broker_path, broker)
         run = factory.load_json(self.run.run_dir / "run.json")
         run["relay_broker_attestation_sha256"] = factory.sha256_file(broker_path)
@@ -991,6 +1083,22 @@ class TrajectoryAuditTests(unittest.TestCase):
             ).hexdigest(),
             report["one_shot_command_binding"]["template_sha256"],
         )
+
+    def test_current_gate_accepts_historical_relay_interval_and_multiple_waits(self) -> None:
+        broker_path = self.run.run_dir / "relay-broker-attestation.json"
+        broker = factory.load_json(broker_path)
+        broker["request_interval_seconds"] = 120
+        broker["paced_wait_count"] = 31
+        broker["paced_wait_seconds"] = 3576.98896
+        factory.write_json(broker_path, broker)
+        run = factory.load_json(self.run.run_dir / "run.json")
+        run["relay_broker_attestation_sha256"] = factory.sha256_file(broker_path)
+        factory.write_json(self.run.run_dir / "run.json", run)
+
+        report = self.run.audit()
+
+        self.assertTrue(report["hard_pass"], report["anomalies"])
+        self.assertNotIn("relay_broker_attestation", self.codes(report))
 
     def test_duplicate_command_without_source_change_fails_efficiency_gate(self) -> None:
         events = self.insert_before_change(
@@ -1060,7 +1168,7 @@ class TrajectoryAuditTests(unittest.TestCase):
         self.assertIn("repeated_file_view", self.codes(report))
         self.assertEqual(1, report["counts"]["repeated_file_views_without_change"])
 
-    def test_repeated_source_edit_fails_efficiency_gate(self) -> None:
+    def test_repeated_source_edit_is_reviewable_efficiency_warning(self) -> None:
         events = copy.deepcopy(self.run.events)
         first_change_end = next(
             index
@@ -1083,9 +1191,11 @@ class TrajectoryAuditTests(unittest.TestCase):
 
         report = self.run.audit(events)
 
-        self.assertFalse(report["hard_pass"])
-        self.assertFalse(report["checks"]["efficient_tool_use"])
+        self.assertTrue(report["hard_pass"], report["anomalies"])
+        self.assertTrue(report["checks"]["efficient_tool_use"])
         self.assertIn("repeated_source_edit", self.codes(report))
+        anomaly = next(item for item in report["anomalies"] if item["code"] == "repeated_source_edit")
+        self.assertEqual("warning", anomaly["severity"])
         self.assertEqual(1, report["counts"]["repeated_source_edits"])
 
     def test_file_change_uses_isolated_workspace_namespace(self) -> None:
@@ -1283,6 +1393,44 @@ class TrajectoryAuditTests(unittest.TestCase):
         report = self.run.audit_history_with_valid_protected_batch()
 
         self.assertTrue(report["hard_pass"], report["anomalies"])
+
+    def test_indeterminate_abandonment_without_trajectory_remains_in_execution_chain(self) -> None:
+        prior = self.run.add_indeterminate_rejected_run()
+
+        report = self.run.audit_history_with_valid_protected_batch()
+
+        self.assertTrue(report["hard_pass"], report["anomalies"])
+        history = report["trajectory_history_attestation"]
+        self.assertEqual(2, history["execution_run_count"])
+        self.assertEqual(1, history["trajectory_run_count"])
+        self.assertEqual(1, history["nonempty_trajectory_run_count"])
+        self.assertEqual(1, history["indeterminate_unattested_run_count"])
+        evidence = history["prior_rejected_runs"][0]
+        self.assertEqual(prior.name, evidence["run_id"])
+        self.assertEqual("indeterminate_abandonment", evidence["rejection_kind"])
+        self.assertIsNone(evidence["trajectory_sha256"])
+        self.assertEqual("unattested_raw_output_excluded", evidence["trajectory_evidence"])
+
+    def test_unattested_indeterminate_trajectory_is_not_promoted_to_history_evidence(self) -> None:
+        self.run.add_indeterminate_rejected_run(leave_unattested_trajectory=True)
+
+        report = self.run.audit_history_with_valid_protected_batch()
+
+        self.assertTrue(report["hard_pass"], report["anomalies"])
+        history = report["trajectory_history_attestation"]
+        self.assertEqual(1, history["trajectory_run_count"])
+        self.assertEqual(1, history["nonempty_trajectory_run_count"])
+        self.assertIsNone(history["prior_rejected_runs"][0]["trajectory_sha256"])
+
+    def test_non_indeterminate_rejection_still_requires_protected_trajectory(self) -> None:
+        prior = self.run.add_prior_rejected_run()
+        (prior / "trajectory.jsonl").unlink()
+
+        report = factory.trajectory_audit(self.run.data, self.run.run_dir)
+
+        self.assertFalse(report["hard_pass"])
+        self.assertIn("one_shot_attestation", self.codes(report))
+        self.assertIsInstance(report["trajectory_history_attestation"].get("error"), str)
 
     def test_empty_trace_with_semantic_or_incomplete_gate_fails_closed(self) -> None:
         empty_prior = self.run.add_empty_technical_rejected_run()

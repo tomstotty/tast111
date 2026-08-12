@@ -100,6 +100,42 @@ class RepositoryCatalogTests(unittest.TestCase):
         with self.assertRaisesRegex(CatalogError, "未进入终态"):
             self.catalog.complete(lease)
 
+    def test_controller_can_auditably_recover_only_ineligible_calibration_misclassification(self) -> None:
+        lease = self.catalog.claim("slot-01", key_or_url=self.url)
+        self.catalog.freeze_scan(lease, "a" * 40, self.candidates())
+        old_reason = "批处理只记录了一轮 panic，误判为复现不足"
+        new_reason = "可恢复的技术校准拒绝：等待单容器内二十个独立测试进程"
+        self.catalog.set_candidate_status(lease, FIX_ONE, "ineligible", reason=old_reason)
+
+        recovered = self.catalog.recover_technical_calibration(
+            lease, FIX_ONE, reason=new_reason
+        )
+
+        self.assertEqual("failed", recovered["status"])
+        self.assertEqual(new_reason, recovered["terminal_reason"])
+        events = self.catalog.candidate_status_events(self.url, FIX_ONE)
+        self.assertEqual(1, len(events))
+        self.assertEqual("ineligible", events[0]["previous_status"])
+        self.assertEqual("failed", events[0]["new_status"])
+        self.assertEqual(old_reason, events[0]["previous_reason"])
+        self.assertEqual(new_reason, events[0]["reason"])
+        with self.assertRaisesRegex(CatalogError, "未进入终态"):
+            self.catalog.complete(lease)
+        with self.assertRaisesRegex(CatalogError, "只允许撤销当前 ineligible"):
+            self.catalog.recover_technical_calibration(lease, FIX_ONE, reason=new_reason)
+
+    def test_technical_calibration_recovery_cannot_reopen_accepted_or_rejected(self) -> None:
+        lease = self.catalog.claim("slot-01", key_or_url=self.url)
+        self.catalog.freeze_scan(lease, "a" * 40, self.candidates())
+        self.catalog.set_candidate_status(lease, FIX_ONE, "accepted", reason="已验收")
+        self.catalog.set_candidate_status(lease, FIX_TWO, "rejected", reason="语义拒收")
+
+        for fix_sha in (FIX_ONE, FIX_TWO):
+            with self.assertRaisesRegex(CatalogError, "只允许撤销当前 ineligible"):
+                self.catalog.recover_technical_calibration(
+                    lease, fix_sha, reason="不得恢复"
+                )
+
     def test_repeated_live_claim_is_idempotent_and_does_not_overwrite_proof(self) -> None:
         old = self.catalog.claim("slot-01", key_or_url=self.url)
         current = self.catalog.claim("slot-01", key_or_url=self.url)

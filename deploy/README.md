@@ -52,6 +52,8 @@ CIFS、FUSE、overlay 或 WSL 的 `/mnt` 下。安装和每次启动都会用 `f
 │   ├── Goleta-Go 专项数据生产.xlsx
 │   └── tools.env
 ├── control/
+├── state/
+│   └── samples/
 ├── runs/
 ├── sources/
 ├── task-capsules/
@@ -60,6 +62,11 @@ CIFS、FUSE、overlay 或 WSL 的 `/mnt` 下。安装和每次启动都会用 `f
     ├── run-slot-01
     └── ... run-slot-05
 ```
+
+每个待生产样本放在 `state/samples/<sample_id>/`，其中至少包含受控的
+`manifest.json` 与 `setup.sh`。安装器通过 `GO_FACTORY_SAMPLE_DEFINITIONS_ROOT` 把这个仓库外
+目录固定给五个 slot；正式导出只从该位置复验 setup，不回退读取 Harness checkout 中的
+`samples/`。
 
 这些文件和目录都属于服务器运行态，不提交回 Harness 仓库。运行 marker 逐字节绑定交付模板、
 `deployment.json` 和 `tools.env` 的 SHA-256。使用同一模板和同一配置重复安装是幂等的；模板、
@@ -82,7 +89,7 @@ secret-manager exec --env SUPER_RELAY_KEY -- \
 
 启动器不会读取 `~/.bashrc`，不会保存、回显或转发 key 到任务工作区。不要把 key 写入 `tools.env`、`deployment.json`、仓库、命令历史或 systemd unit 正文。
 
-每个 slot 有独立的 runs、workspace 和 temp 路径；control、仓库目录、交付目录和限流状态由五个 slot 共享。单机五路可以使用当前 SQLite 中心状态。跨服务器并行不能共享 SQLite 文件，应先迁移为集中式租约数据库与对象存储。
+每个 slot 有独立的 runs、workspace 和 temp 路径；control、仓库目录、交付目录以及容量/去重租约由五个 slot 共享。Relay 请求节拍只属于各自 CLI 会话的 broker，不写入共享 SQLite。单机五路可以使用当前 SQLite 中心状态。跨服务器并行不能共享 SQLite 文件，应先迁移为集中式租约数据库与对象存储。
 
 ## 五个控制会话
 

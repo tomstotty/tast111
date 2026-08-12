@@ -76,39 +76,42 @@
 
 ## 运行方式
 
-在 Linux/WSL 部署后，通过仓库顶层的参数化 slot 启动器运行；凭据由宿主的
-进程环境或秘密管理服务注入，不写入仓库，也不要求读取交互式 shell 配置：
+在 Linux/WSL 完成 `deploy/install.sh` 后，通过安装器生成的 slot 启动器运行。样本定义放在
+仓库外的 `/srv/go-harness-runtime/state/samples/<sample_id>/`；凭据由宿主进程环境或秘密
+管理服务注入，不写入仓库，也不要求读取交互式 shell 配置：
 
 ```bash
 export SUPER_RELAY_KEY='由秘密管理服务注入'
-bash deploy/run-slot.sh --config /srv/go-harness/config/deployment.json 1 doctor
-bash deploy/run-slot.sh --config /srv/go-harness/config/deployment.json 1 pipeline /path/to/manifest.json --live
+RUN=/srv/go-harness-runtime/bin/run-slot-01
+MANIFEST=/srv/go-harness-runtime/state/samples/bugfix_example_001/manifest.json
+"$RUN" doctor
+"$RUN" pipeline "$MANIFEST" --live
 ```
 
 第一次 `pipeline` 会在完成轨迹机械审计后暂停。主控制器完成 `controller-review.json` 后，只恢复后处理，不再进入 Task Agent：
 
 ```bash
-python3 factory.py pipeline samples/go-real-hashicorp-lru-expired-001/manifest.json --resume
+"$RUN" pipeline "$MANIFEST" --resume
 ```
 
 也可以逐阶段观察：
 
 ```bash
-python3 factory.py validate samples/go-real-hashicorp-lru-expired-001/manifest.json
-python3 factory.py prepare samples/go-real-hashicorp-lru-expired-001/manifest.json
-python3 factory.py calibrate samples/go-real-hashicorp-lru-expired-001/manifest.json
-python3 factory.py task-agent-prepare samples/go-real-hashicorp-lru-expired-001/manifest.json
-python3 factory.py task-agent-execute samples/go-real-hashicorp-lru-expired-001/manifest.json --live
-python3 factory.py task-agent-collect samples/go-real-hashicorp-lru-expired-001/manifest.json
-python3 factory.py verify samples/go-real-hashicorp-lru-expired-001/manifest.json
-python3 factory.py trajectory-audit samples/go-real-hashicorp-lru-expired-001/manifest.json
-python3 factory.py controller-review-validate samples/go-real-hashicorp-lru-expired-001/manifest.json
-python3 factory.py submission-audit samples/go-real-hashicorp-lru-expired-001/manifest.json
-python3 factory.py gate samples/go-real-hashicorp-lru-expired-001/manifest.json
-python3 factory.py publication-prepare samples/go-real-hashicorp-lru-expired-001/manifest.json
-python3 factory.py publication-push samples/go-real-hashicorp-lru-expired-001/manifest.json
-python3 factory.py export samples/go-real-hashicorp-lru-expired-001/manifest.json --promote
-python3 factory.py cleanup samples/go-real-hashicorp-lru-expired-001/manifest.json
+"$RUN" validate "$MANIFEST"
+"$RUN" prepare "$MANIFEST"
+"$RUN" calibrate "$MANIFEST"
+"$RUN" task-agent-prepare "$MANIFEST"
+"$RUN" task-agent-execute "$MANIFEST" --live
+"$RUN" task-agent-collect "$MANIFEST"
+"$RUN" verify "$MANIFEST"
+"$RUN" trajectory-audit "$MANIFEST"
+"$RUN" controller-review-validate "$MANIFEST"
+"$RUN" submission-audit "$MANIFEST"
+"$RUN" gate "$MANIFEST"
+"$RUN" publication-prepare "$MANIFEST"
+"$RUN" publication-push "$MANIFEST"
+"$RUN" export "$MANIFEST" --promote
+"$RUN" cleanup "$MANIFEST"
 ```
 
 `pipeline` 在 gate 接受后会停在 `awaiting_publication`，不会自动联网或推送。完成独立的发布准备、推送和远端复验后进入 `awaiting_export`，执行带 `--promote` 的 export 后成为终态 `accepted`。正常流程不依赖人工调用 `cleanup`：slot 在切换下一题前自动执行；显式命令只用于独立维护或恢复。清理必须发生在创建外置 Task capsule 的同一个 WSL/Linux slot 中；如果当前宿主无法解析该 capsule，脚本失败关闭，不会领取下一题，也不会留下“已清理”的假签收。
@@ -129,7 +132,7 @@ Docker 不负责调用 Codex CLI。它只负责工厂侧的可信校准和独立
 - `--resume` 从 operation 的下一个未完成阶段继续；尚未消费调用权时可以完成当前 run 的首次 Task Agent 调用，账本存在后绝不能再次进入该 run 的 CLI 会话。
 - `requeue` 只允许尚未启动 Task Agent 的样本。
 - 多 worker 可以并行处理不同 `sample_id`；样本级排他锁、run 级账本和最近一次拒收授权共同防止同一样本并发或无授权重复启动。生产级跨服务器并行时应把租约队列迁移到 PostgreSQL，并为每个样本使用一次性 Linux runner 和集中对象存储。
-- 生产默认提供 5 个独立 Task Agent 资源槽和 5 个 Docker 验证槽，因此不同样本最多可以有 5 个独立会话和 5 个可信验证同时运行。每个 run 仍严格只有一次会话、一次提示词；`task_agent_launch_cooldown_seconds` 默认 20 秒，对新会话做全局启动错峰。Relay broker 还会对每一次上游请求（包括同一会话的工具续传）执行跨进程共享的防突发冷却：默认从上一条上游响应关闭时起等待至少 20 秒。所有槽位通过共享状态库原子预约转发时间，响应关闭时再次原子延长冷却，等待中的请求会在转发前重新读取截止时间。该间隔可通过 `GO_FACTORY_RELAY_REQUEST_INTERVAL_SECONDS` 调整；节流不会重试、重放或追加提示词。可以通过 `GO_FACTORY_TASK_AGENT_SLOTS`、`GO_FACTORY_DOCKER_SLOTS` 和 `GO_FACTORY_TASK_AGENT_LAUNCH_COOLDOWN_SECONDS` 调整容量与启动错峰；需要串行诊断时显式把对应槽数设为 1。
+- 生产默认提供 5 个独立 Task Agent 资源槽和 5 个 Docker 验证槽，因此不同样本最多可以有 5 个独立会话和 5 个可信验证同时运行。每个 run 仍严格只有一次会话、一次提示词。默认不对独立会话做启动错峰，Relay broker 的请求时间状态也只存在于各自的 broker 实例中；Harness 不会因另一个会话的模型或工具续请求人为延迟当前会话。`GO_FACTORY_RELAY_REQUEST_INTERVAL_SECONDS` 仅可选地限制同一会话内相邻请求，默认为 0，范围为 0–120 秒；它不会重试、重放或追加提示词。操作系统、Docker、上游配额和正式交付锁仍可能形成共享竞争。需要串行诊断时，可显式把对应槽数设为 1。
 - `cleanup` 只处理当前样本的精确受控子目录，不删除 shared source root 或 Docker 镜像。仓库 campaign 仍活跃时共享 bare mirror 必须保留；只有中心 catalog 已把冻结清单中每个候选都置为终态并将 campaign 标为 `exhausted` 后，才可显式运行 `cleanup-mirror <manifest> --mirror <精确路径>`。镜像路径只接受受控根下的扁平 `owner-repository.git`，或当前 source catalog 的精确 `github.com/owner/repository.git` 布局。
 - 每个部署 slot 以 `GO_FACTORY_INSTANCE_ID` 维护独立 lifecycle 指针。正式 export 在工作流写入 `accepted` 前登记当前样本；`claim_next_job`、`full_pipeline`、`prepare`、`task-agent-prepare` 和真实 `task-agent-execute` 都执行同一自动清理栅栏。同一样本的确定性 resume 可以继续，另一 `sample_id` 必须先得到上一题完整 cleanup receipt。
 

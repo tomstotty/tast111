@@ -286,8 +286,8 @@ fi
 if [[ -d $runtime_root && ! -f $runtime_marker && -n $(find "$runtime_root" -mindepth 1 -maxdepth 1 -print -quit) ]]; then
   die "non-empty runtime root is not managed by this installer"
 fi
-mkdir -p -- "$runtime_root/config" "$runtime_root/bin" "$runtime_root/control"
-chmod 700 "$runtime_root" "$runtime_root/config" "$runtime_root/bin" "$runtime_root/control"
+mkdir -p -- "$runtime_root/config" "$runtime_root/bin" "$runtime_root/control" "$runtime_root/state/samples"
+chmod 700 "$runtime_root" "$runtime_root/config" "$runtime_root/bin" "$runtime_root/control" "$runtime_root/state" "$runtime_root/state/samples"
 runtime_filesystem_type=$(sqlite_filesystem_type "$runtime_root")
 state_filesystem_type=$(sqlite_filesystem_type "$runtime_root/control")
 
@@ -376,8 +376,8 @@ config = {
         "controller_slots": slots,
         "task_agent_slots": slots,
         "docker_slots": slots,
-        "task_agent_launch_cooldown_seconds": 20,
-        "relay_request_interval_seconds": 120,
+        "task_agent_launch_cooldown_seconds": 0,
+        "relay_request_interval_seconds": 0,
         "job_lease_seconds": 180,
         "job_heartbeat_seconds": 30,
     },
@@ -411,6 +411,7 @@ tools = {
     "GO_FACTORY_AGENT_RG": rg_name,
     "GO_FACTORY_AGENT_RG_SHA256": digest(Path(rg_name)),
     "GO_FACTORY_ARTIFACT_NODE": node_name,
+    "GO_FACTORY_SAMPLE_DEFINITIONS_ROOT": str(runtime_root / "state" / "samples"),
 }
 if node_modules_name:
     tools["GO_FACTORY_NODE_MODULES"] = node_modules_name

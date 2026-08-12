@@ -181,6 +181,11 @@ install_args=(
 
 PATH="$fakebin:$PATH" FAKE_FSTYPE=ext4 "${install_args[@]}" >/dev/null
 [[ -f $runtime/.go-harness-runtime.json ]] || fail "runtime marker was not created"
+[[ -d $runtime/state/samples ]] || fail "runtime sample definitions root was not created"
+[[ $(stat -c '%a' -- "$runtime/state/samples") == 700 ]] \
+  || fail "runtime sample definitions root is not private"
+assert_contains "$runtime/config/tools.env" \
+  "GO_FACTORY_SAMPLE_DEFINITIONS_ROOT=$runtime/state/samples"
 python3 - "$runtime/.go-harness-runtime.json" <<'PY'
 import json
 from pathlib import Path
@@ -196,6 +201,16 @@ for key in (
     "tools_environment_sha256",
 ):
     assert len(marker[key]) == 64
+PY
+
+python3 - "$runtime/config/deployment.json" <<'PY'
+import json
+from pathlib import Path
+import sys
+
+config = json.loads(Path(sys.argv[1]).read_text(encoding="utf-8"))
+assert config["concurrency"]["task_agent_launch_cooldown_seconds"] == 0
+assert config["concurrency"]["relay_request_interval_seconds"] == 0
 PY
 
 # An exact repeat is idempotent.

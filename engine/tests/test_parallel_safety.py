@@ -36,21 +36,21 @@ class ParallelJsonTests(unittest.TestCase):
 
 
 class TaskAgentResourceLeaseTests(unittest.TestCase):
-    def test_default_policy_has_five_slots_and_launch_stagger(self) -> None:
+    def test_default_policy_has_five_slots_without_cross_session_stagger(self) -> None:
         with (
             mock.patch.object(factory, "load_defaults", return_value={"concurrency": {}}),
             mock.patch.dict(os.environ, {}, clear=True),
         ):
             policy = factory.task_agent_resource_policy()
         self.assertEqual(5, policy["slots"])
-        self.assertEqual(20, policy["cooldown_seconds"])
+        self.assertEqual(0, policy["cooldown_seconds"])
 
-    def test_default_relay_interval_is_conservative_and_configurable(self) -> None:
+    def test_default_relay_interval_adds_no_artificial_wait_and_is_configurable(self) -> None:
         with (
             mock.patch.object(factory, "load_defaults", return_value={"concurrency": {}}),
             mock.patch.dict(os.environ, {}, clear=True),
         ):
-            self.assertEqual(120, factory.relay_request_interval_seconds())
+            self.assertEqual(0, factory.relay_request_interval_seconds())
         with (
             mock.patch.object(factory, "load_defaults", return_value={"concurrency": {}}),
             mock.patch.dict(
@@ -87,6 +87,53 @@ class TaskAgentResourceLeaseTests(unittest.TestCase):
             finally:
                 for lease in leases:
                     factory.release_resource_lease(lease)
+
+    def test_zero_cooldown_ignores_stale_launch_limiter_row(self) -> None:
+        with tempfile.TemporaryDirectory() as raw_root, (
+            mock.patch.object(factory, "STATE", Path(raw_root) / "state")
+        ), mock.patch.object(
+            factory,
+            "load_defaults",
+            return_value={
+                "concurrency": {
+                    "task_agent_slots": 5,
+                    "task_agent_launch_cooldown_seconds": 0,
+                    "task_agent_lease_grace_seconds": 30,
+                }
+            },
+        ), mock.patch.dict(
+            os.environ,
+            {
+                "GO_FACTORY_TASK_AGENT_LAUNCH_COOLDOWN_SECONDS": "0",
+                "GO_FACTORY_TASK_AGENT_SLOT_WAIT_SECONDS": "0",
+            },
+            clear=True,
+        ):
+            connection = factory.queue_connection()
+            try:
+                connection.execute(
+                    """
+                    INSERT OR REPLACE INTO resource_rate_limits(
+                        resource, next_allowed_at, updated_at
+                    )
+                    VALUES ('task_agent_launch', ?, ?)
+                    """,
+                    (10**12, 1.0),
+                )
+                connection.commit()
+            finally:
+                connection.close()
+
+            lease = factory.acquire_task_agent_resource_lease(
+                "run-after-pacing-migration",
+                execution_timeout_seconds=30,
+                wait_seconds=0,
+            )
+            try:
+                self.assertEqual(0, lease["slot"])
+                self.assertEqual(0, lease["launch_cooldown_seconds"])
+            finally:
+                factory.release_resource_lease(lease)
 
     def test_single_global_slot_prevents_parallel_cli_launches(self) -> None:
         with tempfile.TemporaryDirectory() as raw_root, mock.patch.object(

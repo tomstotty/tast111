@@ -399,6 +399,124 @@ test("published accepted record fills the first data row of the blank 18-column 
     exportRecord.publication = publishedSummary;
     await writeJson(exportPath, exportRecord);
 
+    const externalSamples = path.join(root, "external-sample-definitions");
+    await fs.rename(path.join(root, "samples"), externalSamples);
+    try {
+      await context.test("explicit external sample definitions root is used for setup validation", () => {
+        const externalSetup = runInternalBuilder(["--samples", externalSamples]);
+        assert.equal(externalSetup.status, 0, externalSetup.stderr || externalSetup.stdout);
+      });
+    } finally {
+      await fs.rename(externalSamples, path.join(root, "samples"));
+    }
+
+    const explicitMissingSamples = path.join(root, "missing-sample-definitions");
+    await context.test("explicit missing sample root cannot fall back to project samples", () => {
+      const missingExternalRoot = runInternalBuilder(["--samples", explicitMissingSamples]);
+      assert.notEqual(missingExternalRoot.status, 0);
+      assert.match(missingExternalRoot.stderr, /对应的 setup\.sh 不存在/);
+      assert.match(missingExternalRoot.stderr, /missing-sample-definitions/);
+    });
+
+    const directoryLinkType = process.platform === "win32" ? "junction" : "dir";
+    await context.test("explicit sample root link is rejected before setup validation", async (child) => {
+      const linkedSamples = path.join(root, "linked-sample-definitions");
+      try {
+        await fs.symlink(path.join(root, "samples"), linkedSamples, directoryLinkType);
+      } catch (error) {
+        if (["EPERM", "EACCES", "ENOTSUP"].includes(error?.code)) {
+          child.skip(`cannot create directory link on this host: ${error.code}`);
+          return;
+        }
+        throw error;
+      }
+      try {
+        const result = runInternalBuilder(["--samples", linkedSamples]);
+        assert.notEqual(result.status, 0);
+        assert.match(result.stderr, /样本定义根.*(?:符号链接|reparse point)/);
+      } finally {
+        await fs.rm(linkedSamples, { force: true });
+      }
+    });
+
+    await context.test("link in the explicit sample root ancestor chain is rejected", async (child) => {
+      const linkedParent = path.join(root, "linked-sample-parent");
+      try {
+        await fs.symlink(root, linkedParent, directoryLinkType);
+      } catch (error) {
+        if (["EPERM", "EACCES", "ENOTSUP"].includes(error?.code)) {
+          child.skip(`cannot create directory link on this host: ${error.code}`);
+          return;
+        }
+        throw error;
+      }
+      try {
+        const result = runInternalBuilder(["--samples", path.join(linkedParent, "samples")]);
+        assert.notEqual(result.status, 0);
+        assert.match(result.stderr, /样本定义根.*(?:符号链接|reparse point)/);
+      } finally {
+        await fs.rm(linkedParent, { force: true });
+      }
+    });
+
+    await context.test("sample id directory link is rejected", async (child) => {
+      const realSampleDirectory = path.join(root, "samples", `${sampleId}.real`);
+      await fs.rename(setupRoot, realSampleDirectory);
+      let linked = false;
+      try {
+        try {
+          await fs.symlink(realSampleDirectory, setupRoot, directoryLinkType);
+          linked = true;
+        } catch (error) {
+          if (["EPERM", "EACCES", "ENOTSUP"].includes(error?.code)) {
+            child.skip(`cannot create directory link on this host: ${error.code}`);
+            return;
+          }
+          throw error;
+        }
+        const result = runInternalBuilder();
+        assert.notEqual(result.status, 0);
+        assert.match(result.stderr, /样本定义目录.*(?:符号链接|reparse point)/);
+      } finally {
+        if (linked) await fs.rm(setupRoot, { force: true });
+        await fs.rename(realSampleDirectory, setupRoot);
+      }
+    });
+
+    await context.test("setup script link is rejected", async (child) => {
+      const setupPath = path.join(setupRoot, "setup.sh");
+      const realSetupPath = path.join(setupRoot, "setup.sh.real");
+      const junctionTarget = path.join(setupRoot, "setup-junction-target");
+      await fs.rename(setupPath, realSetupPath);
+      let linked = false;
+      try {
+        try {
+          await fs.symlink(realSetupPath, setupPath, "file");
+          linked = true;
+        } catch (error) {
+          if (!["EPERM", "EACCES", "ENOTSUP"].includes(error?.code)) throw error;
+          try {
+            await fs.mkdir(junctionTarget);
+            await fs.symlink(junctionTarget, setupPath, directoryLinkType);
+            linked = true;
+          } catch (junctionError) {
+            if (!["EPERM", "EACCES", "ENOTSUP"].includes(junctionError?.code)) {
+              throw junctionError;
+            }
+            child.skip(`cannot create a setup path link on this host: ${junctionError.code}`);
+            return;
+          }
+        }
+        const result = runInternalBuilder();
+        assert.notEqual(result.status, 0);
+        assert.match(result.stderr, /setup\.sh.*(?:符号链接|reparse point)/);
+      } finally {
+        if (linked) await fs.rm(setupPath, { force: true });
+        await fs.rm(junctionTarget, { recursive: true, force: true });
+        await fs.rename(realSetupPath, setupPath);
+      }
+    });
+
     const setupPath = path.join(setupRoot, "setup.sh");
     const hiddenSetupPath = path.join(setupRoot, "setup.sh.hidden");
     await fs.rename(setupPath, hiddenSetupPath);

@@ -263,6 +263,19 @@ class RepositoryCatalog:
             );
             CREATE UNIQUE INDEX IF NOT EXISTS candidate_sample_unique
                 ON commit_candidates(sample_id) WHERE sample_id IS NOT NULL;
+            CREATE TABLE IF NOT EXISTS candidate_status_events (
+                event_id INTEGER PRIMARY KEY AUTOINCREMENT,
+                repo_key TEXT NOT NULL,
+                fix_sha TEXT NOT NULL,
+                previous_status TEXT NOT NULL,
+                new_status TEXT NOT NULL,
+                previous_reason TEXT,
+                reason TEXT NOT NULL,
+                owner TEXT NOT NULL,
+                fencing_token INTEGER NOT NULL,
+                created_at REAL NOT NULL,
+                FOREIGN KEY(repo_key, fix_sha) REFERENCES commit_candidates(repo_key, fix_sha)
+            );
             """
         )
 
@@ -580,6 +593,82 @@ class RepositoryCatalog:
             )
             connection.commit()
         return next(item for item in self.candidates(lease.repo_key) if item["fix_sha"] == fix_sha)
+
+    def recover_technical_calibration(
+        self,
+        lease: RepositoryLease,
+        fix_sha: str,
+        *,
+        reason: str,
+    ) -> dict[str, Any]:
+        """Undo only a controller-confirmed calibration misclassification.
+
+        This is deliberately narrower than ``set_candidate_status``: it cannot
+        reopen accepted/rejected work or an arbitrary ineligible candidate.  The
+        candidate remains unfinished as ``failed`` until the controller reruns
+        calibration after the Harness defect is fixed.
+        """
+        if not FULL_SHA.fullmatch(fix_sha) or not isinstance(reason, str) or not reason.strip():
+            raise CatalogError("技术校准恢复必须提供合法 fix_sha 与非空原因")
+        reason = reason.strip()
+        now = time.time()
+        with contextlib.closing(self.connect()) as connection:
+            connection.execute("BEGIN IMMEDIATE")
+            self._require_lease(
+                connection, lease.repo_key, lease.owner, lease.lease_token, lease.fencing_token
+            )
+            current = connection.execute(
+                "SELECT * FROM commit_candidates WHERE repo_key=? AND fix_sha=?",
+                (lease.repo_key, fix_sha),
+            ).fetchone()
+            if current is None:
+                connection.rollback()
+                raise CatalogError("candidate 不在冻结扫描清单中")
+            if current["status"] != "ineligible":
+                connection.rollback()
+                raise CatalogError("技术校准恢复只允许撤销当前 ineligible 误判")
+            connection.execute(
+                """
+                INSERT INTO candidate_status_events(
+                    repo_key, fix_sha, previous_status, new_status, previous_reason,
+                    reason, owner, fencing_token, created_at
+                ) VALUES (?, ?, ?, 'failed', ?, ?, ?, ?, ?)
+                """,
+                (
+                    lease.repo_key,
+                    fix_sha,
+                    current["status"],
+                    current["terminal_reason"],
+                    reason,
+                    lease.owner,
+                    lease.fencing_token,
+                    now,
+                ),
+            )
+            connection.execute(
+                """
+                UPDATE commit_candidates
+                SET status='failed', terminal_reason=?, updated_at=?
+                WHERE repo_key=? AND fix_sha=?
+                """,
+                (reason, now, lease.repo_key, fix_sha),
+            )
+            connection.commit()
+        return next(item for item in self.candidates(lease.repo_key) if item["fix_sha"] == fix_sha)
+
+    def candidate_status_events(self, key_or_url: str, fix_sha: str) -> list[dict[str, Any]]:
+        if not FULL_SHA.fullmatch(fix_sha):
+            raise CatalogError("fix_sha 非法")
+        key = repository_key(key_or_url) if "://" in key_or_url else key_or_url.casefold()
+        with contextlib.closing(self.connect()) as connection:
+            rows = connection.execute(
+                """
+                SELECT * FROM candidate_status_events
+                WHERE repo_key=? AND fix_sha=? ORDER BY event_id
+                """,
+                (key, fix_sha),
+            ).fetchall()
+            return [dict(row) for row in rows]
 
     def complete(self, lease: RepositoryLease) -> dict[str, Any]:
         now = time.time()

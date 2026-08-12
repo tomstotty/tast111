@@ -1,8 +1,10 @@
 from __future__ import annotations
 
 import copy
+import hashlib
 import sys
 import tempfile
+import threading
 import unittest
 from pathlib import Path
 from unittest import mock
@@ -106,6 +108,15 @@ class PromptHygieneTests(unittest.TestCase):
         value = "修复 HTTP User-Agent 解析，并检查 main、email 与 domain。"
         self.assertEqual([], factory.text_hygiene_findings(value, location="test"))
 
+    def test_single_word_marker_does_not_match_across_word_boundaries(self) -> None:
+        value = "Compare magnitude differently, OR make independent local copies."
+        findings = factory.text_hygiene_findings(value, location="test")
+        self.assertFalse(any(item["detail"] == "gemini" for item in findings), findings)
+
+    def test_single_word_marker_still_matches_as_a_standalone_token(self) -> None:
+        findings = factory.text_hygiene_findings("Gemini generated this.", location="test")
+        self.assertTrue(any(item["detail"] == "gemini" for item in findings), findings)
+
     def test_raw_trajectory_narrative_blocks_internal_automation_descriptions(self) -> None:
         with tempfile.TemporaryDirectory() as temp:
             path = Path(temp) / "trajectory.jsonl"
@@ -163,6 +174,19 @@ class PromptHygieneTests(unittest.TestCase):
             runner.assert_not_called()
 
 
+class PublicationBranchNameTests(unittest.TestCase):
+    def test_go_prefix_may_be_omitted_from_library_slug(self) -> None:
+        data = manifest("bugfix_humanize_001")
+        data["source"]["upstream_repo"] = "https://github.com/dustin/go-humanize"
+        self.assertEqual("bugfix_humanize_001", factory.publication_branch_name(data))
+
+    def test_unrelated_library_slug_is_rejected(self) -> None:
+        data = manifest("bugfix_other_001")
+        data["source"]["upstream_repo"] = "https://github.com/dustin/go-humanize"
+        with self.assertRaisesRegex(factory.FactoryError, "上游仓库名"):
+            factory.publication_branch_name(data)
+
+
 class PreparedRunBindingTests(unittest.TestCase):
     def setUp(self) -> None:
         self.temp = tempfile.TemporaryDirectory()
@@ -176,7 +200,11 @@ class PreparedRunBindingTests(unittest.TestCase):
         (state / "baseline" / ".git").mkdir(parents=True)
         factory.write_json(state / "manifest.json", self.data)
         factory.write_json(state / "prepared.json", {
+            "manifest_sha256": factory.manifest_fingerprint(self.data),
             "preparation_sha256": factory.preparation_fingerprint(self.data),
+            "prompt_sha256": hashlib.sha256(
+                factory.agent_prompt(self.data).encode("utf-8")
+            ).hexdigest(),
             "public_test_paths": [],
             "public_test_patch_sha256": None,
             "source_provenance": {
@@ -930,6 +958,60 @@ class PublicationPreparationTests(unittest.TestCase):
             first = factory.prepare_github_publication(self.data, self.run_dir)
             second = factory.prepare_github_publication(self.data, self.run_dir)
         self.assertEqual(first, second)
+
+    def test_concurrent_prepare_is_excluded_without_blocking_the_publication_job(self) -> None:
+        accepted = {"decision": "accepted", "checks": {"all": True}}
+        materialization_entered = threading.Event()
+        allow_materialization = threading.Event()
+        first_results: list[dict] = []
+        first_errors: list[BaseException] = []
+        real_materialize = factory.materialize_publication_source
+
+        def blocking_materialize(*args, **kwargs):
+            materialization_entered.set()
+            if not allow_materialization.wait(timeout=5):
+                raise AssertionError("并发 publication prepare 测试未及时释放首个调用")
+            return real_materialize(*args, **kwargs)
+
+        def run_first_prepare() -> None:
+            try:
+                first_results.append(
+                    factory.prepare_github_publication(self.data, self.run_dir)
+                )
+            except BaseException as exc:  # surfaced deterministically below
+                first_errors.append(exc)
+
+        patches = (
+            mock.patch.object(factory, "require_automated_source_policy"),
+            mock.patch.object(
+                factory, "audit_submission_artifacts", return_value={"hard_pass": True}
+            ),
+            mock.patch.object(factory, "hard_gate", return_value=accepted),
+            mock.patch.object(
+                factory,
+                "materialize_publication_source",
+                side_effect=blocking_materialize,
+            ),
+        )
+        worker = threading.Thread(target=run_first_prepare, daemon=True)
+        with patches[0], patches[1], patches[2], patches[3]:
+            worker.start()
+            try:
+                self.assertTrue(materialization_entered.wait(timeout=5))
+                with self.assertRaisesRegex(factory.FactoryError, "publication-push 正由"):
+                    factory.prepare_github_publication(self.data, self.run_dir)
+            finally:
+                allow_materialization.set()
+                worker.join(timeout=5)
+            self.assertFalse(worker.is_alive())
+            self.assertEqual([], first_errors)
+            self.assertEqual(1, len(first_results))
+            repeated = factory.prepare_github_publication(self.data, self.run_dir)
+
+        self.assertEqual(first_results[0], repeated)
+        job = factory.publication_job(self.data["sample_id"], self.run_dir.name)
+        self.assertIsNotNone(job)
+        self.assertEqual("awaiting-publish-configuration", job["status"])
 
     def test_tampered_plan_is_terminally_blocked(self) -> None:
         accepted = {"decision": "accepted", "checks": {"all": True}}

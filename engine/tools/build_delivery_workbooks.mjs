@@ -134,6 +134,61 @@ async function walkExports(root) {
   return found.sort();
 }
 
+async function assertNoLinkOrReparsePathChain(rawTarget, label, { allowMissing = false } = {}) {
+  // Keep the caller's lexical path until every existing component has been
+  // inspected.  realpath alone would follow a link and erase the identity we
+  // need to reject.
+  const target = path.resolve(rawTarget);
+  const parsed = path.parse(target);
+  const components = path.relative(parsed.root, target).split(path.sep).filter(Boolean);
+  let current = parsed.root;
+  for (let index = 0; index < components.length; index += 1) {
+    current = path.join(current, components[index]);
+    let stats;
+    try {
+      stats = await fs.lstat(current);
+    } catch (error) {
+      if (allowMissing && error?.code === "ENOENT") return target;
+      throw new Error(`${label} 无法 lstat: ${current}`);
+    }
+    if (stats.isSymbolicLink()) {
+      throw new Error(`${label} 全链条含符号链接或 reparse point: ${current}`);
+    }
+    let followedStats;
+    try {
+      followedStats = await fs.stat(current);
+    } catch {
+      throw new Error(`${label} 无法 stat: ${current}`);
+    }
+    // Comparing file identities also catches link-like entries on hosts where
+    // lstat does not classify a reparse point as a symbolic link.  Do not
+    // compare path spellings: Windows short-name aliases can legitimately
+    // canonicalize to a different string without traversing a reparse point.
+    if (stats.dev !== followedStats.dev || stats.ino !== followedStats.ino) {
+      throw new Error(`${label} 全链条含符号链接或 reparse point: ${current}`);
+    }
+    if (index < components.length - 1 && !stats.isDirectory()) {
+      throw new Error(`${label} 全链条含非目录组件: ${current}`);
+    }
+  }
+  return target;
+}
+
+async function validateSampleDefinitionsRoot(rawRoot) {
+  const root = await assertNoLinkOrReparsePathChain(
+    rawRoot,
+    "样本定义根",
+    { allowMissing: true },
+  );
+  if (await exists(root)) {
+    const stats = await fs.lstat(root);
+    if (!stats.isDirectory() || stats.isSymbolicLink()) {
+      throw new Error(`样本定义根必须是非链接目录: ${root}`);
+    }
+  }
+  return root;
+}
+
 async function walkRunDirectories(root) {
   if (!(await exists(root))) return [];
   const found = [];
@@ -191,6 +246,24 @@ function canonicalJson(value) {
 
 function canonicalSha256(value) {
   return crypto.createHash("sha256").update(canonicalJson(value), "utf8").digest("hex");
+}
+
+const VOLATILE_ATTESTATION_KEYS = new Set([
+  "created_at", "updated_at", "started_at", "finished_at", "gated_at",
+  "audited_at", "verified_at", "duration_seconds",
+]);
+
+function stableAttestationValue(value) {
+  if (Array.isArray(value)) return value.map(stableAttestationValue);
+  if (value && typeof value === "object") {
+    return Object.fromEntries(
+      Object.keys(value)
+        .sort()
+        .filter((key) => !VOLATILE_ATTESTATION_KEYS.has(key))
+        .map((key) => [key, stableAttestationValue(value[key])]),
+    );
+  }
+  return value;
 }
 
 async function fileSha256(target) {
@@ -409,7 +482,8 @@ export async function loadLatestRecords(stateRoot, runsRoot, publicationRemote) 
         || run.run_id !== runId
         || audit.sample_id !== sampleId
         || audit.run_id !== runId
-        || canonicalJson(record.gate) !== canonicalJson(gate)
+        || canonicalJson(stableAttestationValue(record.gate))
+          !== canonicalJson(stableAttestationValue(gate))
         || gate.decision !== "accepted"
       ) {
         throw new Error("run identity or accepted gate content mismatch");
@@ -424,7 +498,14 @@ export async function loadLatestRecords(stateRoot, runsRoot, publicationRemote) 
       ) {
         throw new Error("missing or mismatched production source provenance v2");
       }
-      if (run.input_manifest_sha256 !== canonicalSha256(manifest)) {
+      const exactManifestBinding = run.input_manifest_sha256 === canonicalSha256(manifest);
+      const preparationCompatibleBinding = (
+        SHA256.test(String(run.preparation_sha256 ?? ""))
+        && run.preparation_sha256 === prepared.preparation_sha256
+        && gate.checks?.task_input_bound_to_manifest === true
+        && gate.checks?.production_source_attested === true
+      );
+      if (!exactManifestBinding && !preparationCompatibleBinding) {
         throw new Error("run is not bound to the current manifest");
       }
       if (audit.hard_pass !== true) {
@@ -706,7 +787,7 @@ function harnessCell(entry) {
   return typeof version === "string" && version.trim() ? version.trim() : "Codex CLI";
 }
 
-async function validateEntry(entry, projectRoot) {
+async function validateEntry(entry, samplesRoot) {
   const record = entry.record;
   const manifest = entry.manifest;
   const alwaysRequired = [
@@ -745,7 +826,25 @@ async function validateEntry(entry, projectRoot) {
       throw new Error(`${entry.sourcePath} 的目标验证缺少 -run`);
     }
 
-    const setupPath = path.join(projectRoot, "samples", manifest.sample_id, "setup.sh");
+    if (!SAFE_ID.test(manifest.sample_id)) {
+      throw new Error(`${entry.sourcePath} 的 sample_id 不能安全映射到样本定义目录`);
+    }
+    const sampleDirectory = await assertNoLinkOrReparsePathChain(
+      path.join(samplesRoot, manifest.sample_id),
+      `${entry.sourcePath} 对应的样本定义目录`,
+      { allowMissing: true },
+    );
+    if (await exists(sampleDirectory)) {
+      const sampleStats = await fs.lstat(sampleDirectory);
+      if (!sampleStats.isDirectory() || sampleStats.isSymbolicLink()) {
+        throw new Error(`${entry.sourcePath} 对应的样本定义目录必须是非链接目录`);
+      }
+    }
+    const setupPath = await assertNoLinkOrReparsePathChain(
+      path.join(sampleDirectory, "setup.sh"),
+      `${entry.sourcePath} 对应的 setup.sh`,
+      { allowMissing: true },
+    );
     if (!(await exists(setupPath))) {
       throw new Error(`${entry.sourcePath} 对应的 setup.sh 不存在: ${setupPath}`);
     }
@@ -754,6 +853,10 @@ async function validateEntry(entry, projectRoot) {
       throw new Error(`${entry.sourcePath} 对应的 setup.sh 必须是普通文件`);
     }
     const setup = await fs.readFile(setupPath, "utf8");
+    await assertNoLinkOrReparsePathChain(
+      setupPath,
+      `${entry.sourcePath} 对应的 setup.sh`,
+    );
     if (!setup.includes(manifest.source.upstream_repo) || !setup.includes(manifest.source.base_commit)) {
       throw new Error(`${entry.sourcePath} 对应的 setup.sh 未绑定上游仓库和问题提交 D`);
     }
@@ -763,9 +866,9 @@ async function validateEntry(entry, projectRoot) {
   }
 }
 
-async function rowFor(entry, projectRoot) {
+async function rowFor(entry, samplesRoot) {
   const task = entry.manifest;
-  await validateEntry(entry, projectRoot);
+  await validateEntry(entry, samplesRoot);
   const trajectoryName = generatedTrajectoryNameFor(entry);
   return [
     task.sample_id,
@@ -789,7 +892,7 @@ async function rowFor(entry, projectRoot) {
   ];
 }
 
-async function createWorkbook(artifact, entries, projectRoot, templatePath, outputPath, renderPath) {
+async function createWorkbook(artifact, entries, samplesRoot, templatePath, outputPath, renderPath) {
   const { FileBlob, SpreadsheetFile } = artifact;
   const workbook = await SpreadsheetFile.importXlsx(await FileBlob.load(templatePath));
   const sheet = workbook.worksheets.getItem(TEMPLATE_SHEET);
@@ -799,7 +902,7 @@ async function createWorkbook(artifact, entries, projectRoot, templatePath, outp
   }
   const templateExample = sheet.getRange("A2:R2").values?.[0] ?? [];
   const hasLegacyTemplateExample = legacyTemplateExample(templateExample);
-  const rows = await Promise.all(entries.map((entry) => rowFor(entry, projectRoot)));
+  const rows = await Promise.all(entries.map((entry) => rowFor(entry, samplesRoot)));
   const existingRows = sheet.getUsedRange(true)?.values ?? [];
   const existingDeliveryRows = new Map();
   const templateNonemptyRows = [];
@@ -1119,6 +1222,8 @@ async function promoteBundle(artifact, entries, internalWorkbookPath, templatePa
 async function main() {
   const args = parseArgs(process.argv.slice(2));
   const root = path.resolve(args.root);
+  const samplesInput = args.samples ?? path.join(root, "samples");
+  const samplesRoot = await validateSampleDefinitionsRoot(samplesInput);
   const stateRoot = path.resolve(args.state ?? path.join(root, ".factory"));
   const runsRoot = path.resolve(args.runs);
   const outputRoot = path.resolve(args.output);
@@ -1177,7 +1282,7 @@ async function main() {
     confirmed: await createWorkbook(
       artifact,
       confirmed,
-      root,
+      samplesRoot,
       templatePath,
       confirmedPath,
       renderRoot ? path.join(renderRoot, "审核通过.png") : null,

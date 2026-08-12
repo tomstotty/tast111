@@ -3,6 +3,7 @@ import contextlib
 import io
 import json
 import os
+import re
 import shutil
 import subprocess
 import sys
@@ -72,6 +73,11 @@ def write_empty_c_test_provenance(data: dict, state: Path, prepared: dict) -> No
         "factory_authored_tests": False,
     })
     prepared.update({
+        "manifest_sha256": factory.manifest_fingerprint(data),
+        "preparation_sha256": factory.preparation_fingerprint(data),
+        "prompt_sha256": factory.hashlib.sha256(
+            data["user_query"].strip().encode("utf-8")
+        ).hexdigest(),
         "public_test_paths": [],
         "public_test_patch_sha256": None,
         "source_provenance": {
@@ -81,12 +87,19 @@ def write_empty_c_test_provenance(data: dict, state: Path, prepared: dict) -> No
             "public_test_patch_sha256": None,
         },
     })
+    factory.write_json(state / "manifest.json", data)
     factory.write_json(state / "prepared.json", prepared)
 
 
 class ValidationTests(unittest.TestCase):
     def test_valid_manifest(self):
         self.assertEqual([], factory.validate_manifest(valid_manifest()))
+
+    def test_manifest_rejects_nonfixed_docker_user(self):
+        data = valid_manifest()
+        data["runner"]["user"] = "1000:1000"
+        errors = factory.validate_manifest(data)
+        self.assertTrue(any("65534:65534" in error for error in errors), errors)
 
     def test_manifest_rejects_english_only_human_facing_text(self):
         data = valid_manifest()
@@ -441,6 +454,93 @@ class CodexCommandTests(unittest.TestCase):
         self.assertIn("GOFLAGS=-mod=readonly", command)
         self.assertEqual("sh", command[-3])
         self.assertEqual("-c", command[-2])
+
+    def test_docker_runner_rejects_explicit_root_user(self):
+        with self.assertRaisesRegex(factory.FactoryError, "固定"):
+            factory.command_in_runner(
+                "go version",
+                Path("C:/work"),
+                {
+                    "type": "docker",
+                    "image": "golang:1.22.12",
+                    "network": "none",
+                    "user": "0:0",
+                },
+                allow_host_exec=False,
+            )
+
+    def test_docker_runner_rejects_noncanonical_user(self):
+        with self.assertRaisesRegex(factory.FactoryError, "固定"):
+            factory.command_in_runner(
+                "go version",
+                Path("C:/work"),
+                {
+                    "type": "docker",
+                    "image": "golang:1.22.12",
+                    "network": "none",
+                    "user": "00:0",
+                },
+                allow_host_exec=False,
+            )
+
+    def test_docker_runner_supports_explicit_legacy_module_mode(self):
+        completed = {
+            "returncode": 0,
+            "stdout": "",
+            "stderr": "",
+            "timed_out": False,
+            "duration_seconds": 0,
+        }
+        with mock.patch.object(factory, "run_process", return_value=completed) as execute:
+            factory.command_in_runner(
+                "go test ./... -count=1",
+                Path("C:/work"),
+                {
+                    "type": "docker",
+                    "image": "golang:1.26.0",
+                    "network": "none",
+                    "go111module": "off",
+                },
+                allow_host_exec=False,
+            )
+        command = execute.call_args.args[0]
+        self.assertIn("GO111MODULE=off", command)
+
+    @unittest.skipUnless(os.name == "posix", "POSIX permission probe")
+    def test_disposable_runner_tree_is_readable_without_exposing_parent(self):
+        with tempfile.TemporaryDirectory() as temp:
+            parent = Path(temp) / "private"
+            root = parent / "workspace"
+            nested = root / "nested"
+            nested.mkdir(parents=True)
+            regular = nested / "x.go"
+            executable = root / "setup.sh"
+            regular.write_text("package x\n", encoding="utf-8")
+            executable.write_text("#!/bin/sh\n", encoding="utf-8")
+            parent.chmod(0o755)
+            root.chmod(0o700)
+            nested.chmod(0o700)
+            regular.chmod(0o600)
+            executable.chmod(0o700)
+
+            factory.make_disposable_runner_tree_readable(root)
+
+            self.assertEqual(0o700, parent.stat().st_mode & 0o777)
+            self.assertEqual(0o755, root.stat().st_mode & 0o777)
+            self.assertEqual(0o755, nested.stat().st_mode & 0o777)
+            self.assertEqual(0o644, regular.stat().st_mode & 0o777)
+            self.assertEqual(0o755, executable.stat().st_mode & 0o777)
+
+    @unittest.skipUnless(os.name == "posix", "POSIX permission probe")
+    def test_disposable_runner_tree_rejects_symlinks(self):
+        with tempfile.TemporaryDirectory() as temp:
+            parent = Path(temp) / "private"
+            root = parent / "workspace"
+            root.mkdir(parents=True)
+            (root / "target.go").write_text("package x\n", encoding="utf-8")
+            (root / "link.go").symlink_to(root / "target.go")
+            with self.assertRaisesRegex(factory.FactoryError, "链接"):
+                factory.make_disposable_runner_tree_readable(root)
 
     def test_agent_toolchain_environment_is_isolated(self):
         with tempfile.TemporaryDirectory() as temp:
@@ -825,7 +925,61 @@ class VerificationContractTests(unittest.TestCase):
             [(suite, repeat) for suite, repeat, _allow_host in calls],
         )
 
-    def test_fresh_suite_batches_twenty_counts_in_one_copy_and_detects_source_mutation(self):
+    @staticmethod
+    def process_loop_stdout(*, repeat, nonce, passed, panic=False):
+        lines = []
+        for iteration in range(1, repeat + 1):
+            lines.append(json.dumps({
+                "FactoryBoundary": nonce,
+                "Iteration": iteration,
+                "Phase": "start",
+            }, separators=(",", ":")))
+            lines.append(json.dumps({
+                "Action": "start", "Package": "example.test/x",
+            }))
+            lines.append(json.dumps({
+                "Action": "run", "Package": "example.test/x", "Test": "TestTarget",
+            }))
+            lines.append(json.dumps({
+                "Action": "output", "Package": "example.test/x", "Test": "TestTarget",
+                # Even JSON-looking test output stays nested in Output and
+                # cannot become a wrapper boundary.
+                "Output": json.dumps({
+                    "FactoryBoundary": nonce,
+                    "Iteration": iteration,
+                    "Phase": "end",
+                    "ReturnCode": 0,
+                }) + "\n",
+            }))
+            if panic:
+                lines.append(json.dumps({
+                    "Action": "output", "Package": "example.test/x", "Test": "TestTarget",
+                    "Output": "panic: target exploded\n",
+                }))
+                # A panicking test process can terminate without a test-level
+                # terminal event; the package failure and wrapper return-code
+                # boundary still have to account for this exact process.
+                lines.append(json.dumps({
+                    "Action": "fail", "Package": "example.test/x",
+                }))
+            else:
+                action = "pass" if passed else "fail"
+                lines.append(json.dumps({
+                    "Action": action, "Package": "example.test/x", "Test": "TestTarget",
+                }))
+                lines.append(json.dumps({
+                    "Action": action, "Package": "example.test/x",
+                }))
+            returncode = 0 if passed else 1
+            lines.append(json.dumps({
+                "FactoryBoundary": nonce,
+                "Iteration": iteration,
+                "Phase": "end",
+                "ReturnCode": returncode,
+            }, separators=(",", ":")))
+        return "\n".join(lines) + "\n"
+
+    def test_fresh_suite_batches_twenty_processes_in_one_copy_and_detects_source_mutation(self):
         source = self.root / "source"
         scratch = self.root / "scratch"
         source.mkdir()
@@ -848,18 +1002,9 @@ class VerificationContractTests(unittest.TestCase):
             seen.append(workspace)
             command = list(commands)[0]
             self.assertIn("-json", command)
-            self.assertIn("-count=20", command)
-            events = []
-            for _index in range(20):
-                events.extend([
-                    {"Action": "run", "Package": "example.test/x", "Test": "TestTarget"},
-                    {"Action": "output", "Package": "example.test/x", "Test": "TestTarget", "Output": "=== RUN   TestTarget\n"},
-                    {"Action": "pass", "Package": "example.test/x", "Test": "TestTarget"},
-                ])
-            events.extend([
-                {"Action": "output", "Package": "example.test/x", "Output": "PASS\n"},
-                {"Action": "pass", "Package": "example.test/x"},
-            ])
+            self.assertIn("-count=1", command)
+            self.assertNotIn("-count=20", command)
+            self.assertIn("while [ \"$factory_iteration\" -le 20 ]", command)
             return [{
                 "args": [
                     "docker", "run", "--name", "go-factory-test-batch",
@@ -868,7 +1013,9 @@ class VerificationContractTests(unittest.TestCase):
                 ],
                 "command": command,
                 "returncode": 0,
-                "stdout": "\n".join(json.dumps(item) for item in events) + "\n",
+                "stdout": self.process_loop_stdout(
+                    repeat=20, nonce="b" * 64, passed=True,
+                ),
                 "stderr": "",
                 "timed_out": False,
                 "started_at": "2026-08-13T00:00:00Z",
@@ -879,7 +1026,9 @@ class VerificationContractTests(unittest.TestCase):
                 "docker_isolation": isolated,
             }]
 
-        with mock.patch.object(factory, "run_suite", side_effect=successful_suite):
+        with mock.patch.object(factory.secrets, "token_hex", return_value="b" * 64), mock.patch.object(
+            factory, "run_suite", side_effect=successful_suite,
+        ):
             attempts = factory.run_fresh_suite(
                 source, scratch, "target", ["go test ./... -count=1"], 20,
                 {"type": "docker", "image": "golang:1.22.12", "network": "none"},
@@ -887,7 +1036,7 @@ class VerificationContractTests(unittest.TestCase):
             )
         self.assertEqual(1, len(seen))
         self.assertEqual(20, len(attempts))
-        self.assertEqual({"go-test-count-json-batch"}, {item["execution_mode"] for item in attempts})
+        self.assertEqual({"go-test-process-loop-json-batch"}, {item["execution_mode"] for item in attempts})
         self.assertEqual({1}, {item["batch_invocation_count"] for item in attempts})
         self.assertTrue(all(item["source_unchanged"] for item in attempts))
         self.assertTrue(all(item["docker_isolation_enforced"] for item in attempts))
@@ -916,6 +1065,18 @@ class VerificationContractTests(unittest.TestCase):
         self.assertFalse(rejected_raw["valid"])
         self.assertTrue(any("唯一原始 stdout" in error for error in rejected_raw["errors"]))
 
+        tampered_boundary = copy.deepcopy(attempts)
+        tampered_boundary[0]["commands"][0]["batch_raw_stdout"] = (
+            tampered_boundary[0]["commands"][0]["batch_raw_stdout"].replace(
+                '"ReturnCode":0', '"ReturnCode":1', 1,
+            )
+        )
+        rejected_boundary = factory.validate_batched_go_test_evidence(
+            tampered_boundary, "go test ./... -count=1", 20, expected_passed=True,
+        )
+        self.assertFalse(rejected_boundary["valid"])
+        self.assertTrue(any("原始" in error or "返回码" in error for error in rejected_boundary["errors"]))
+
         def mutating_suite(_commands, workspace, _runner, *, allow_host_exec):
             (workspace / "x.go").write_text("package changed\n", encoding="utf-8")
             return [{"returncode": 0, "docker_isolation": isolated}]
@@ -928,6 +1089,103 @@ class VerificationContractTests(unittest.TestCase):
             )
         self.assertTrue(mutated[0]["commands_passed"])
         self.assertFalse(mutated[0]["source_unchanged"])
+
+    def test_fresh_suite_records_twenty_red_processes_when_every_test_panics(self):
+        source = self.root / "panic-source"
+        scratch = self.root / "panic-scratch"
+        source.mkdir()
+        (source / "x.go").write_text("package x\n", encoding="utf-8")
+        nonce = "c" * 64
+        isolated = {
+            "network_none": True,
+            "rootfs_read_only": True,
+            "workspace_read_only": True,
+            "capabilities_dropped": True,
+            "no_new_privileges": True,
+            "non_root_user": True,
+            "ephemeral_tmpfs": True,
+            "module_downloads_disabled": True,
+        }
+        seen_commands = []
+
+        def panicking_suite(commands, workspace, _runner, *, allow_host_exec):
+            self.assertFalse(allow_host_exec)
+            command = list(commands)[0]
+            seen_commands.append(command)
+            return [{
+                "args": [
+                    "docker", "run", "--name", "go-factory-panic-batch",
+                    "--mount", f"type=bind,source={workspace},target=/workspace,readonly",
+                    "sh", "-c", command,
+                ],
+                "command": command,
+                "returncode": 1,
+                "stdout": self.process_loop_stdout(
+                    repeat=20, nonce=nonce, passed=False, panic=True,
+                ),
+                "stderr": "",
+                "timed_out": False,
+                "started_at": "2026-08-13T00:00:00Z",
+                "finished_at": "2026-08-13T00:00:01Z",
+                "docker_resource_lease": {
+                    "resource": "docker", "slot": 0, "released": True,
+                },
+                "docker_isolation": isolated,
+            }]
+
+        with mock.patch.object(factory.secrets, "token_hex", return_value=nonce), mock.patch.object(
+            factory, "run_suite", side_effect=panicking_suite,
+        ):
+            attempts = factory.run_fresh_suite(
+                source, scratch, "panic-target", ["go test ./... -count=1"], 20,
+                {"type": "docker", "image": "golang:1.22.12", "network": "none"},
+                allow_host_exec=False,
+            )
+
+        self.assertEqual(1, len(seen_commands), "the suite must use one docker invocation")
+        self.assertEqual(20, len(attempts))
+        self.assertTrue(all(item["passed"] is False for item in attempts))
+        self.assertEqual(
+            [1] * 20,
+            [item["commands"][0]["returncode"] for item in attempts],
+        )
+        self.assertEqual(
+            list(range(1, 21)),
+            [item["commands"][0]["batch_iteration"] for item in attempts],
+        )
+        self.assertTrue(all(item["source_unchanged"] for item in attempts))
+        validation = factory.validate_batched_go_test_evidence(
+            attempts, "go test ./... -count=1", 20, expected_passed=False,
+        )
+        self.assertTrue(validation["valid"], validation["errors"])
+        self.assertEqual(20, validation["reparsed_iteration_count"])
+        parsed = factory.parse_go_test_json_batch(
+            attempts[0]["commands"][0]["batch_raw_stdout"],
+            20,
+            boundary_nonce=nonce,
+        )
+        self.assertEqual(40, parsed["boundary_count"])
+        self.assertEqual([1] * 20, parsed["iteration_returncodes"])
+        self.assertEqual(["TestTarget"], parsed["top_level_tests"])
+
+    def test_process_loop_requires_direct_cache_disabled_go_test(self):
+        nonce = "d" * 64
+        command = factory.batched_go_test_command(
+            "go test ./... -run '^TestTarget$' -count=1",
+            20,
+            boundary_nonce=nonce,
+        )
+        self.assertEqual(1, command.count("go test"))
+        self.assertIn("-count=1", command)
+        self.assertNotIn("-count=20", command)
+        with self.assertRaisesRegex(factory.FactoryError, "缺少 -count=1"):
+            factory.batched_go_test_command(
+                "go test ./...", 20, boundary_nonce=nonce,
+            )
+        with self.assertRaisesRegex(factory.FactoryError, "只含一个 -count=1"):
+            factory.batched_go_test_command(
+                "go test ./... -count=20", 20, boundary_nonce=nonce,
+            )
 
 
 @unittest.skipUnless(shutil.which("git"), "git is required")
@@ -1226,18 +1484,18 @@ class PrepareTests(unittest.TestCase):
             self.assertTrue(allow_host_exec)
             is_target = "TestTarget" in command
             passed = not is_target or "return 2" in (workspace / "x.go").read_text(encoding="utf-8")
-            events = []
-            if "-json" in command and "-count=20" in command:
-                action = "pass" if passed else "fail"
-                for _index in range(20):
-                    events.extend([
-                        {"Action": "run", "Test": "TestTarget"},
-                        {"Action": action, "Test": "TestTarget"},
-                    ])
-                events.append({"Action": action, "Package": "example.test"})
+            stdout = ""
+            if "-json" in command and "-count=1" in command and "while" in command:
+                nonce_match = re.search(r'FactoryBoundary":"([0-9a-f]{64})', command)
+                self.assertIsNotNone(nonce_match)
+                stdout = VerificationContractTests.process_loop_stdout(
+                    repeat=20,
+                    nonce=nonce_match.group(1),
+                    passed=passed,
+                )
             return {
                 "returncode": 0 if passed else 1,
-                "stdout": "".join(json.dumps(event) + "\n" for event in events),
+                "stdout": stdout,
                 "stderr": "",
                 "timed_out": False,
                 "duration_seconds": 0,
@@ -1292,15 +1550,7 @@ class PrepareTests(unittest.TestCase):
         state = factory.sample_state(data)
         calibration = state / "calibration.json"
         calibration.write_bytes(b"calibration-sentinel\n")
-        run_dir = factory.RUNS / data["sample_id"] / "run-sentinel"
-        run_dir.mkdir(parents=True)
-        trajectory = run_dir / "trajectory.jsonl"
-        trajectory.write_bytes(b"trajectory-sentinel\n")
         before_calibration = calibration.read_bytes()
-        before_trajectory = trajectory.read_bytes()
-
-        # generator 不改变来源快照、测试命令或 runner，旧样本可以只迁移证明。
-        data["generator"] = {"model": "another-model", "reasoning_effort": "medium"}
 
         with mock.patch.object(factory, "require_automated_source_policy"), mock.patch.object(
             factory, "fetch_github_upstream_attestation", side_effect=self.fake_upstream_attestation
@@ -1311,9 +1561,11 @@ class PrepareTests(unittest.TestCase):
         self.assertFalse(refreshed["calibration_rerun"])
         self.assertFalse(refreshed["task_agent_rerun"])
         self.assertEqual(before_calibration, calibration.read_bytes())
-        self.assertEqual(before_trajectory, trajectory.read_bytes())
         exact_fetch.assert_called_once_with(data, repo.resolve())
         prepared = factory.load_json(state / "prepared.json")
+        self.assertEqual(data, factory.load_json(state / "manifest.json"))
+        self.assertEqual(factory.manifest_fingerprint(data), prepared["manifest_sha256"])
+        self.assertFalse((state / "protected" / "manifest-migration.json").exists())
         attestation = state / "protected" / "upstream-attestation.json"
         self.assertEqual(
             factory.sha256_file(attestation),
@@ -1321,6 +1573,119 @@ class PrepareTests(unittest.TestCase):
         )
         parsed = factory.build_parser().parse_args(["attest-source", "manifest.json"])
         self.assertEqual("attest-source", parsed.command)
+
+    def test_attest_source_refuses_problem_statement_migration(self):
+        repo, base, fix = self.make_repo()
+        data = valid_manifest(str(repo))
+        data["sample_id"] = "go-test-attestation-prompt-drift"
+        data["source"]["base_commit"] = base
+        data["source"]["fix_commit"] = fix
+        self.attach_source_evidence(data)
+        with mock.patch.object(factory, "require_automated_source_policy"), mock.patch.object(
+            factory, "fetch_github_upstream_attestation", side_effect=self.fake_upstream_attestation
+        ):
+            factory.prepare(data, force=False)
+        state = factory.sample_state(data)
+        frozen = factory.load_json(state / "manifest.json")
+        changed = copy.deepcopy(data)
+        changed["user_query"] += "\n追加要求"
+        with mock.patch.object(factory, "require_automated_source_policy"), mock.patch.object(
+            factory, "fetch_github_upstream_attestation"
+        ) as exact_fetch:
+            with self.assertRaisesRegex(factory.FactoryError, "完整 manifest"):
+                factory.refresh_upstream_attestation(changed)
+        exact_fetch.assert_not_called()
+        self.assertEqual(frozen, factory.load_json(state / "manifest.json"))
+
+    def test_frozen_manifest_refuses_generator_drift_even_with_existing_run(self):
+        repo, base, fix = self.make_repo()
+        data = valid_manifest(str(repo))
+        data["sample_id"] = "go-test-started-run-manifest-drift"
+        data["source"]["base_commit"] = base
+        data["source"]["fix_commit"] = fix
+        self.attach_source_evidence(data)
+        with mock.patch.object(factory, "require_automated_source_policy"), mock.patch.object(
+            factory, "fetch_github_upstream_attestation", side_effect=self.fake_upstream_attestation
+        ):
+            factory.prepare(data, force=False)
+        run_dir = factory.RUNS / data["sample_id"] / "run-001"
+        run_dir.mkdir(parents=True)
+        factory.write_json(run_dir / "run.json", {
+            "sample_id": data["sample_id"],
+            "run_id": run_dir.name,
+            "input_manifest_sha256": factory.manifest_fingerprint(data),
+        })
+        changed = copy.deepcopy(data)
+        changed["generator"] = {"model": "another-model", "timeout_seconds": 7200}
+        with self.assertRaisesRegex(factory.FactoryError, "完整 manifest"):
+            factory.require_frozen_prepared_manifest(changed)
+        self.assertEqual(data, factory.load_json(factory.sample_state(data) / "manifest.json"))
+
+    def test_frozen_manifest_rejects_acceptance_and_publication_policy_drift(self):
+        repo, base, fix = self.make_repo()
+        data = valid_manifest(str(repo))
+        data["sample_id"] = "go-test-frozen-acceptance-policy"
+        data["source"]["base_commit"] = base
+        data["source"]["fix_commit"] = fix
+        self.attach_source_evidence(data)
+        with mock.patch.object(factory, "require_automated_source_policy"), mock.patch.object(
+            factory, "fetch_github_upstream_attestation", side_effect=self.fake_upstream_attestation
+        ):
+            factory.prepare(data, force=False)
+
+        mutations = {
+            "gold": lambda value: value["gold_root_cause"].update(
+                {"mechanism": "看过轨迹后改写的失效机制"}
+            ),
+            "success": lambda value: value["success_criteria"].append("新增验收条件"),
+            "publication": lambda value: value.update(
+                {"publication": {"allow_new_source_paths": ["new.go"]}}
+            ),
+            "generator": lambda value: value["generator"].update(
+                {"reasoning_effort": "medium"}
+            ),
+        }
+        for field, mutate in mutations.items():
+            with self.subTest(field=field):
+                changed = copy.deepcopy(data)
+                mutate(changed)
+                self.assertEqual([], factory.validate_manifest(changed))
+                with self.assertRaisesRegex(factory.FactoryError, "完整 manifest"):
+                    factory.require_frozen_prepared_manifest(changed)
+        self.assertEqual(
+            data,
+            factory.load_json(factory.sample_state(data) / "manifest.json"),
+        )
+
+    def test_force_prepare_and_direct_verify_cannot_bypass_frozen_manifest(self):
+        repo, base, fix = self.make_repo()
+        data = valid_manifest(str(repo))
+        data["sample_id"] = "go-test-force-prepare-frozen-manifest"
+        data["source"]["base_commit"] = base
+        data["source"]["fix_commit"] = fix
+        self.attach_source_evidence(data)
+        with mock.patch.object(factory, "require_automated_source_policy"), mock.patch.object(
+            factory, "fetch_github_upstream_attestation", side_effect=self.fake_upstream_attestation
+        ):
+            factory.prepare(data, force=False)
+
+        state = factory.sample_state(data)
+        frozen_manifest = (state / "manifest.json").read_bytes()
+        frozen_prepared = (state / "prepared.json").read_bytes()
+        changed = copy.deepcopy(data)
+        changed["success_criteria"].append("看过结果后新增的验收条件")
+
+        with mock.patch.object(factory, "fetch_github_upstream_attestation") as exact_fetch:
+            with self.assertRaisesRegex(factory.FactoryError, "完整 manifest"):
+                factory.prepare(changed, force=True)
+        exact_fetch.assert_not_called()
+        self.assertEqual(frozen_manifest, (state / "manifest.json").read_bytes())
+        self.assertEqual(frozen_prepared, (state / "prepared.json").read_bytes())
+
+        with mock.patch.object(factory, "latest_run") as latest:
+            with self.assertRaisesRegex(factory.FactoryError, "完整 manifest"):
+                factory.verify_run(changed, allow_host_exec=False)
+        latest.assert_not_called()
 
     def test_attest_source_refuses_changes_that_require_reprepare_or_recalibration(self):
         repo, base, fix = self.make_repo()
@@ -1336,7 +1701,9 @@ class PrepareTests(unittest.TestCase):
 
         mutations = {
             "source": lambda manifest: manifest["source"].update({"fix_commit": "0" * 40}),
-            "reproduction": lambda manifest: manifest["reproduction"]["verify_cmds"].append("go test ./changed/..."),
+            "reproduction": lambda manifest: manifest["reproduction"]["verify_cmds"].append(
+                "go test ./changed/... -count=1"
+            ),
             "runner": lambda manifest: manifest["runner"].update({"image": "golang:1.22.13"}),
         }
         for field, mutate in mutations.items():
@@ -1346,7 +1713,7 @@ class PrepareTests(unittest.TestCase):
                 with mock.patch.object(factory, "require_automated_source_policy"), mock.patch.object(
                     factory, "fetch_github_upstream_attestation"
                 ) as exact_fetch:
-                    with self.assertRaisesRegex(factory.FactoryError, "\u6765\u6e90/\u590d\u73b0/runner"):
+                    with self.assertRaisesRegex(factory.FactoryError, "完整 manifest"):
                         factory.refresh_upstream_attestation(changed)
                 exact_fetch.assert_not_called()
 

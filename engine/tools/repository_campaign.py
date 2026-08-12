@@ -155,6 +155,11 @@ def parser() -> argparse.ArgumentParser:
     item.add_argument("--reason")
     item.add_argument("--sample-id")
 
+    item = commands.add_parser("recover-technical-calibration")
+    item.add_argument("lease", type=Path)
+    item.add_argument("fix_sha")
+    item.add_argument("--reason", required=True)
+
     item = commands.add_parser("complete")
     item.add_argument("lease", type=Path)
     item.add_argument("--output", type=Path, required=True)
@@ -261,6 +266,15 @@ def main() -> int:
                 args.status,
                 reason=args.reason,
                 sample_id=args.sample_id,
+            )
+        elif args.command == "recover-technical-calibration":
+            result = catalog.recover_technical_calibration(
+                lease_from_file(
+                    args.lease,
+                    expected_owner=os.environ.get("GO_FACTORY_INSTANCE_ID"),
+                ),
+                args.fix_sha,
+                reason=args.reason,
             )
         elif args.command == "complete":
             result = catalog.complete(lease_from_file(

@@ -137,9 +137,9 @@ high =
 
 ## 正式交付后的空间回收
 
-`cleanup` 是终态后的确定性维护阶段，不改变 `accepted`。正式 export 会先在当前 `GO_FACTORY_INSTANCE_ID` 的 lifecycle 指针登记 `cleanup_required`；同一 slot 的 `claim_next_job` 在队列事务开始前自动清理，`full_pipeline`、workspace/task prepare 和真实 execute 入口再次兜底。相同 `sample_id` 的未完成确定性阶段可 resume；另一题在 cleanup receipt 完整前不能被领取或准备。显式 `cleanup` 只是维护/恢复入口，不是正常流程中的人工步骤。清理在任何删除前重新验证 active operation 与 pipeline result 都为 `accepted`、gate 接受、publication job 为 `published`、推送签收已独立远端复验、`formal-export-receipt.json` 存在，并重新打开当前正式工作簿核对十八字段及当前样本唯一 trajectory 引用。正式 trajectory、run 原始 JSONL、内部 evidence 副本必须逐字节相同。
+`cleanup` 是终态后的确定性维护阶段，不改变 `accepted`。正式 export 会先在当前 `GO_FACTORY_INSTANCE_ID` 的 lifecycle 指针登记 `cleanup_required`；同一 slot 的 `claim_next_job` 在队列事务开始前自动清理，`full_pipeline`、workspace/task prepare 和真实 execute 入口再次兜底。相同 `sample_id` 的未完成确定性阶段可 resume；另一题在 cleanup receipt 完整前不能被领取或准备。显式 `cleanup` 只是维护/恢复入口，不是正常流程中的人工步骤。清理支持两种真实工作流绑定：若样本存在 active operation，则 operation 与 `pipeline-result.json` 都必须精确绑定当前 manifest/run 且状态为 `accepted`；若 active operation 确实不存在，则进入 `standalone-stage-receipts` 模式，不能伪造 operation，而是重新执行 hard gate 并逐项验证 publication push、accepted export、正式晋升签收和当前 slot lifecycle。active 指针存在但损坏、链接或无法解析时一律失败关闭，不能降级成 standalone。两种模式都会重新打开当前正式工作簿核对十八字段及当前样本唯一 trajectory 引用；正式 trajectory、run 原始 JSONL、内部 evidence 副本必须逐字节相同。
 
-清理目标全部由 manifest、固定状态根和 run 清单推导，先对每个精确目录验证边界、拒绝 symlink/junction/reparse point，再在首个删除前记录目录内容哈希、文件数与字节数。允许删除的仅有样本 baseline/oracle/calibration scratch、所有 run 的 workspace/cache/candidate/verify scratch、外置 WSL capsule、样本 slot temp、publication source 和有 source-import 强绑定且未被其他 manifest 引用的独立导入仓库。正式交付、原始轨迹、patch、验证、控制器审查、publication/export 收据、内部 evidence 和共享 Docker image保留。中断后的 `prepared/deleting` 收据只能按原目标与哈希继续，不能扩大范围。
+清理目标全部由 manifest、固定状态根和 run 清单推导，先对每个精确目标根验证边界并拒绝根路径上的 symlink/junction/reparse point，再在首个删除前记录目录内容哈希、文件数与字节数。目标树内部的普通 POSIX symlink 只按链接自身及其目标文本计入哈希，遍历和删除都不会跟随；非符号链接 reparse point 仍失败关闭。允许删除的仅有样本 baseline/oracle/calibration scratch、所有 run 的 workspace/cache/candidate/verify scratch、外置 WSL capsule、样本 slot temp、publication source 和有 source-import 强绑定且未被其他 manifest 引用的独立导入仓库。正式交付、原始轨迹、patch、验证、控制器审查、publication/export 收据、内部 evidence 和共享 Docker image保留。中断后的 `prepared/deleting` 收据只能按原目标与哈希继续，不能扩大范围。
 
 共享 bare mirror 不属于单题清理。`cleanup-mirror` 还必须从中心 repository catalog 证明 campaign 的 scan 已冻结、状态为 `exhausted`、全部 candidate 已进入 `accepted/rejected/ineligible` 终态、campaign ID 与 manifest 一致，且显式路径严格等于批准根下的 `owner-repository.git` 或 `github.com/owner/repository.git`，才允许删除。
 
@@ -148,6 +148,6 @@ high =
 - Task Agent 仅在 WSL2 的 bubblewrap 自定义权限 profile 中运行；bugfix 工作区可写，diagnosis 只读，网络关闭。
 - gold、fix commit、原始 Git 历史和私有测试不挂入 Task Agent 可读范围。
 - Codex launcher、Go 工具链和隔离 profile 都固定路径与 SHA-256。
-- 模型内 shell 看不到 relay 密钥；外层工厂进程从已 `source ~/.bashrc` 的 WSL shell 继承 `SUPER_RELAY_KEY`。
-- Relay broker 在每次上游转发前，通过共享 `queue.sqlite3` 原子预约全局时间槽；每条上游响应关闭后，再原子地把共享冷却延长到“关闭时间 + 120 秒”。已经等待的请求会在真正转发前重读完成冷却截止时间，因此不会只按上一请求的开始时间计算间隔。数据库事务在等待前提交，不会在 sleep 期间占用共享写锁。限速只延迟既有请求，不执行重试、重放或补充提示。
+- 模型内 shell 看不到 relay 密钥；外层工厂进程只从启动进程环境或秘密管理服务继承 `SUPER_RELAY_KEY`，启动器不会读取 shell 配置或把密钥写盘。
+- Relay broker 的请求预约与响应冷却只保存在当前 broker 实例的内存中，不写入共享 `queue.sqlite3`。因此 Harness 不会用跨会话节拍队列串行 5 个 CLI 会话；操作系统调度、上游配额和其他共享资源的竞争不在该保证内。会话内间隔默认为 0，可选配置范围为 0–120 秒；它只延迟当前会话的已有请求，不执行重试、重放或补充提示。客户端断开或 broker 关闭时，会话内等待会立即取消。
 - 大规模生产应为每个样本使用一次性 Linux runner；SQLite 适合单机试标，多机并行需把同一唯一调用约束迁移到中心 PostgreSQL。

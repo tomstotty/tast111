@@ -1,5 +1,6 @@
 from __future__ import annotations
 
+import hashlib
 import tempfile
 import inspect
 import unittest
@@ -8,6 +9,72 @@ from unittest import mock
 
 import factory
 from tools import audit_campaign, run_campaign
+
+
+def manifest(sample_id: str) -> dict:
+    return {
+        "sample_id": sample_id,
+        "bug_id": f"bug-{sample_id}",
+        "task_type": "bugfix",
+        "bug_category": "error",
+        "source": {
+            "repo": "https://github.com/example/workflow-fixture",
+            "base_commit": "1" * 40,
+            "fix_commit": "2" * 40,
+            "license_confirmed": True,
+            "not_from_benchmark": True,
+        },
+        "go_version": {
+            "toolchain": "1.22.12",
+            "go_mod": "1.22",
+            "gotooolchain": "local",
+        },
+        "reproduction": {
+            "verify_cmds": ["go test ./... -count=1"],
+            "unit_test_cmds": ["go test ./... -run '^TestUnit$' -count=1"],
+            "integration_test_cmds": [
+                "go test ./... -run '^TestIntegration$' -count=1"
+            ],
+            "regression_cmds": ["go test ./... -count=1"],
+            "repeat": 20,
+            "expected": "deterministic",
+        },
+        "runner": {
+            "type": "docker",
+            "image": "golang:1.22.12",
+            "network": "none",
+        },
+        "user_query": "错误返回路径会丢失上游失败信息，请修复该行为并保持正常路径不变。",
+        "gold_root_cause": {
+            "file": "x.go",
+            "symbol": "Run",
+            "mechanism": "错误链在返回时被截断",
+            "evidence": ["修复提交恢复了完整错误链"],
+        },
+        "success_criteria": ["目标测试通过", "单元、集成和回归测试通过"],
+        "generator": {"model": "provider/model", "reasoning_effort": "high"},
+    }
+
+
+def write_prepared_manifest_binding(data: dict) -> None:
+    state = factory.sample_state(data)
+    factory.write_json(state / "manifest.json", data)
+    factory.write_json(
+        state / "prepared.json",
+        {
+            "manifest_sha256": factory.manifest_fingerprint(data),
+            "preparation_sha256": factory.preparation_fingerprint(data),
+            "prompt_sha256": hashlib.sha256(
+                factory.agent_prompt(data).encode("utf-8")
+            ).hexdigest(),
+            "public_test_paths": [],
+            "public_test_patch_sha256": None,
+            "source_provenance": {
+                "public_test_patch": None,
+                "public_test_patch_sha256": None,
+            },
+        },
+    )
 
 
 class WorkflowStateContractTests(unittest.TestCase):
@@ -96,7 +163,7 @@ class PipelineWorkflowTests(unittest.TestCase):
                 run_dir / "rejected-rerun-authorization.json",
                 {"previous_run_id": "run-001"},
             )
-            data = {"sample_id": sample_id}
+            data = manifest(sample_id)
             adopted = (run_dir, factory.load_json(run_dir / "run.json"), {
                 "previous_run_id": "run-001",
             })
@@ -125,6 +192,7 @@ class PipelineWorkflowTests(unittest.TestCase):
             old_state, old_runs = factory.STATE, factory.RUNS
             factory.STATE, factory.RUNS = state, runs
             try:
+                write_prepared_manifest_binding(data)
                 with mock.patch.object(
                     factory, "resumable_external_run", return_value=adopted
                 ):
@@ -288,13 +356,16 @@ class PipelineWorkflowTests(unittest.TestCase):
                 })
                 return {"decision": "accepted"} if stage == "gate" else {}
 
-            data = {"sample_id": "sample-pipeline-001"}
+            data = manifest("sample-pipeline-001")
             with (
+                mock.patch.object(factory, "STATE", root / "state"),
+                mock.patch.object(factory, "RUNS", root / "runs"),
                 mock.patch.object(factory, "operation_paths", return_value=(operation_path, operation)),
                 mock.patch.object(factory, "latest_run", return_value=run_dir),
                 mock.patch.object(factory, "record_pipeline_stage", side_effect=record_stage),
                 mock.patch.object(factory, "publication_job", return_value=None),
             ):
+                write_prepared_manifest_binding(data)
                 result = factory.full_pipeline(
                     data,
                     force=False,
@@ -403,8 +474,10 @@ class PipelineWorkflowTests(unittest.TestCase):
                 })
                 return {"decision": "accepted"} if stage == "gate" else {}
 
-            data = {"sample_id": "sample-export-001"}
+            data = manifest("sample-export-001")
             with (
+                mock.patch.object(factory, "STATE", root / "state"),
+                mock.patch.object(factory, "RUNS", root / "runs"),
                 mock.patch.object(factory, "operation_paths", return_value=(operation_path, operation)),
                 mock.patch.object(factory, "latest_run", return_value=run_dir),
                 mock.patch.object(factory, "record_pipeline_stage", side_effect=record_stage),
@@ -417,6 +490,7 @@ class PipelineWorkflowTests(unittest.TestCase):
                     side_effect=factory.FactoryError("缺少正式晋升签收"),
                 ) as formal_receipt,
             ):
+                write_prepared_manifest_binding(data)
                 with self.assertRaisesRegex(factory.FactoryError, "缺少正式晋升签收"):
                     factory.full_pipeline(
                         data,

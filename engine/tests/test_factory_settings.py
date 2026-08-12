@@ -52,7 +52,8 @@ class FactorySettingsTests(unittest.TestCase):
         self.assertEqual(settings.concurrency.controller_slots, 5)
         self.assertEqual(settings.concurrency.task_agent_slots, 5)
         self.assertEqual(settings.concurrency.docker_slots, 5)
-        self.assertEqual(settings.concurrency.relay_request_interval_seconds, 120)
+        self.assertEqual(settings.concurrency.task_agent_launch_cooldown_seconds, 0)
+        self.assertEqual(settings.concurrency.relay_request_interval_seconds, 0)
         self.assertEqual(settings.publication.remote, factory_settings.DEFAULT_PUBLICATION_REMOTE)
         self.assertEqual(settings.delivery_template, (self.root / "template.xlsx").resolve())
 
@@ -73,6 +74,25 @@ class FactorySettingsTests(unittest.TestCase):
         rendered = settings.environment()
         self.assertNotIn("SUPER_RELAY_KEY", rendered)
         self.assertNotIn("must-not-be-rendered", "\n".join(rendered.values()))
+
+    def test_zero_pacing_is_valid_but_negative_and_over_120_are_rejected(self) -> None:
+        settings = factory_settings.load_settings(
+            self.config_path,
+            environ={
+                "GO_FACTORY_TASK_AGENT_LAUNCH_COOLDOWN_SECONDS": "0",
+                "GO_FACTORY_RELAY_REQUEST_INTERVAL_SECONDS": "0",
+            },
+        )
+        self.assertEqual(0, settings.concurrency.task_agent_launch_cooldown_seconds)
+        self.assertEqual(0, settings.concurrency.relay_request_interval_seconds)
+        for invalid in ("-1", "121"):
+            with self.subTest(invalid=invalid), self.assertRaises(
+                factory_settings.SettingsError
+            ):
+                factory_settings.load_settings(
+                    self.config_path,
+                    environ={"GO_FACTORY_RELAY_REQUEST_INTERVAL_SECONDS": invalid},
+                )
 
     def test_short_environment_aliases_are_supported(self) -> None:
         overridden_delivery = self.root / "delivery-alias"
@@ -185,7 +205,7 @@ class FactorySettingsTests(unittest.TestCase):
         self.assertIn("GO_FACTORY_CONTROLLER_SLOTS=5", result.stdout)
         self.assertIn("GO_FACTORY_TASK_AGENT_SLOTS=5", result.stdout)
         self.assertIn("GO_FACTORY_DOCKER_SLOTS=5", result.stdout)
-        self.assertIn("GO_FACTORY_RELAY_REQUEST_INTERVAL_SECONDS=120", result.stdout)
+        self.assertIn("GO_FACTORY_RELAY_REQUEST_INTERVAL_SECONDS=0", result.stdout)
         self.assertNotIn("SUPER_RELAY_KEY", result.stdout)
         self.assertNotIn("must-not-leak", result.stdout)
 
@@ -226,7 +246,8 @@ class FactorySettingsTests(unittest.TestCase):
         self.assertEqual(example["concurrency"]["controller_slots"], 5)
         self.assertEqual(example["concurrency"]["task_agent_slots"], 5)
         self.assertEqual(example["concurrency"]["docker_slots"], 5)
-        self.assertEqual(example["concurrency"]["relay_request_interval_seconds"], 120)
+        self.assertEqual(example["concurrency"]["task_agent_launch_cooldown_seconds"], 0)
+        self.assertEqual(example["concurrency"]["relay_request_interval_seconds"], 0)
         self.assertEqual(example["publication"]["remote"], factory_settings.DEFAULT_PUBLICATION_REMOTE)
         self.assertEqual(
             factory_settings.DEFAULT_PUBLICATION_REMOTE,

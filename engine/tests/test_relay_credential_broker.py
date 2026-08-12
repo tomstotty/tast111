@@ -471,7 +471,7 @@ class RelayCredentialBrokerTests(unittest.TestCase):
         self.assertTrue(close_result[0]["closed"])
         self.assertEqual(1, close_result[0]["queued_cancellation_count"])
 
-    def test_pacer_waits_for_each_reserved_upstream_slot_without_holding_database_lock(self) -> None:
+    def test_pacer_waits_only_between_requests_in_the_same_broker(self) -> None:
         now = [100.0]
         waits: list[float] = []
 
@@ -479,33 +479,22 @@ class RelayCredentialBrokerTests(unittest.TestCase):
             return now[0]
 
         def sleep(seconds: float) -> None:
-            # The global reservation transaction must already be committed when
-            # the broker starts waiting.
-            connection = factory.queue_connection()
-            try:
-                connection.execute("BEGIN IMMEDIATE")
-                connection.commit()
-            finally:
-                connection.close()
             waits.append(seconds)
             now[0] += seconds
 
-        with tempfile.TemporaryDirectory() as raw_root, mock.patch.object(
-            factory, "STATE", Path(raw_root) / "state"
-        ):
-            broker = factory.RelayCredentialBroker(
-                self.upstream_url,
-                "real-host-secret",
-                allow_insecure_upstream=True,
-                request_interval_seconds=120,
-                clock=clock,
-                sleep=sleep,
-            )
-            broker._pace_upstream_request()
-            now[0] = 110.0
-            broker._complete_upstream_request()
-            broker._pace_upstream_request()
-            proof = broker.attestation()
+        broker = factory.RelayCredentialBroker(
+            self.upstream_url,
+            "real-host-secret",
+            allow_insecure_upstream=True,
+            request_interval_seconds=120,
+            clock=clock,
+            sleep=sleep,
+        )
+        broker._pace_upstream_request()
+        now[0] = 110.0
+        broker._complete_upstream_request()
+        broker._pace_upstream_request()
+        proof = broker.attestation()
 
         self.assertEqual([120.0], waits)
         self.assertEqual(120, proof["request_interval_seconds"])
@@ -514,21 +503,97 @@ class RelayCredentialBrokerTests(unittest.TestCase):
         self.assertEqual(120.0, proof["paced_wait_seconds"])
         self.assertEqual(1, proof["cooldown_completion_count"])
 
-    def test_global_pacer_reservations_are_atomic_across_concurrent_brokers(self) -> None:
-        with tempfile.TemporaryDirectory() as raw_root, mock.patch.object(
-            factory, "STATE", Path(raw_root) / "state"
-        ):
-            with concurrent.futures.ThreadPoolExecutor(max_workers=5) as executor:
-                reservations = list(
-                    executor.map(
-                        lambda _index: factory.reserve_relay_upstream_request(100.0, 120.0),
-                        range(5),
-                    )
-                )
+    def test_independent_brokers_never_share_a_pacing_queue(self) -> None:
+        now = [100.0]
+        first_waits: list[float] = []
+        second_waits: list[float] = []
 
-        self.assertEqual(
-            [100.0, 220.0, 340.0, 460.0, 580.0], sorted(reservations)
+        def clock() -> float:
+            return now[0]
+
+        def make_sleep(waits: list[float]):
+            def sleep(seconds: float) -> None:
+                waits.append(seconds)
+                now[0] += seconds
+            return sleep
+
+        first = factory.RelayCredentialBroker(
+            self.upstream_url,
+            "first-secret",
+            allow_insecure_upstream=True,
+            request_interval_seconds=120,
+            clock=clock,
+            sleep=make_sleep(first_waits),
         )
+        second = factory.RelayCredentialBroker(
+            self.upstream_url,
+            "second-secret",
+            allow_insecure_upstream=True,
+            request_interval_seconds=120,
+            clock=clock,
+            sleep=make_sleep(second_waits),
+        )
+
+        first._pace_upstream_request()
+        first._complete_upstream_request()
+        second._pace_upstream_request()
+
+        self.assertEqual([], first_waits)
+        self.assertEqual([], second_waits)
+        self.assertEqual(1, first.attestation()["pacing_reservation_count"])
+        self.assertEqual(1, second.attestation()["pacing_reservation_count"])
+
+    def test_pacing_stops_promptly_when_the_client_disconnects(self) -> None:
+        now = [100.0]
+        waits: list[float] = []
+
+        def clock() -> float:
+            return now[0]
+
+        def sleep(seconds: float) -> None:
+            waits.append(seconds)
+            now[0] += seconds
+
+        broker = factory.RelayCredentialBroker(
+            self.upstream_url,
+            "real-host-secret",
+            allow_insecure_upstream=True,
+            request_interval_seconds=120,
+            clock=clock,
+            sleep=sleep,
+            reserve_request=lambda _now, _interval: 220.0,
+            read_completion_deadline=lambda: 0.0,
+        )
+
+        with self.assertRaisesRegex(factory.FactoryError, "客户端.*断开"):
+            broker._pace_upstream_request(client_cancelled=lambda: bool(waits))
+
+        self.assertEqual([0.1], waits)
+        self.assertEqual(0.1, broker.attestation()["paced_wait_seconds"])
+
+    def test_pacing_stops_promptly_when_the_broker_closes(self) -> None:
+        now = [100.0]
+        waits: list[float] = []
+
+        def clock() -> float:
+            return now[0]
+
+        broker = factory.RelayCredentialBroker(
+            self.upstream_url,
+            "real-host-secret",
+            allow_insecure_upstream=True,
+            request_interval_seconds=120,
+            clock=clock,
+            sleep=lambda seconds: (waits.append(seconds), now.__setitem__(0, now[0] + seconds)),
+            reserve_request=lambda _now, _interval: 220.0,
+            read_completion_deadline=lambda: 0.0,
+        )
+        broker._closing = True
+
+        with self.assertRaisesRegex(factory.FactoryError, "关闭"):
+            broker._pace_upstream_request()
+
+        self.assertEqual([], waits)
 
     def test_sixty_fifth_unique_request_is_rejected_locally(self) -> None:
         broker = factory.RelayCredentialBroker(

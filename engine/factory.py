@@ -90,8 +90,8 @@ SAFE_ID = re.compile(r"^[a-zA-Z0-9][a-zA-Z0-9._-]{0,127}$")
 FULL_GIT_SHA = re.compile(r"^[0-9a-f]{40}$")
 CHINESE_TEXT = re.compile(r"[\u3400-\u9fff]")
 LEAK_NAME_PATTERNS = ("gold.patch", "solution.patch", "answer.patch", "private_test", "gold_root_cause")
-PUBLICATION_POLICY_VERSION = 3
-TRAJECTORY_AUDIT_POLICY_VERSION = 2
+PUBLICATION_POLICY_VERSION = 4
+TRAJECTORY_AUDIT_POLICY_VERSION = 3
 TRAJECTORY_AUDIT_POLICY_DESCRIPTORS: dict[int, dict[str, Any]] = {
     1: {
         "policy": "trajectory-audit",
@@ -111,6 +111,20 @@ TRAJECTORY_AUDIT_POLICY_DESCRIPTORS: dict[int, dict[str, Any]] = {
         "minimum_target_green_repetitions": 20,
         "required_green_suites": ["target", "unit", "integration", "regression"],
         "candidate_and_protected_tests_must_be_bound": True,
+    },
+    3: {
+        "policy": "trajectory-audit",
+        "version": 3,
+        "wrapped_test_command_severity": "warning",
+        "masked_test_failure_severity": "warning",
+        "repeated_source_edit_severity": "warning",
+        "protected_verification_supplements_postchange_test": True,
+        "protected_verification_is_required_for_bugfix": True,
+        "minimum_target_green_repetitions": 20,
+        "required_green_suites": ["target", "unit", "integration", "regression"],
+        "candidate_and_protected_tests_must_be_bound": True,
+        "relay_interval_binding": "recorded_nonnegative",
+        "relay_paced_wait_count": "unbounded_nonnegative",
     },
 }
 
@@ -405,7 +419,11 @@ def write_phase_artifact(
 
 
 def phase_artifact_valid(path: Path, flow: str, stage: str, *, status: str = "completed") -> bool:
-    if not path.is_file():
+    if (
+        not os.path.lexists(str(path))
+        or not path.is_file()
+        or is_link_or_reparse(path)
+    ):
         return False
     try:
         record = load_json(path)
@@ -959,7 +977,7 @@ def task_agent_resource_policy() -> dict[str, int]:
         cooldown = int(
             cooldown_value
             if cooldown_value is not None
-            else policy.get("task_agent_launch_cooldown_seconds", 20)
+            else policy.get("task_agent_launch_cooldown_seconds", 0)
         )
         grace = int(
             grace_value
@@ -974,144 +992,19 @@ def task_agent_resource_policy() -> dict[str, int]:
 
 
 def relay_request_interval_seconds(defaults: dict[str, Any] | None = None) -> int:
-    """Return the fail-closed minimum gap between any two upstream relay requests."""
+    """Return the optional gap between requests inside one relay session."""
     configured = (load_defaults() if defaults is None else defaults).get("concurrency")
     policy = configured if isinstance(configured, dict) else {}
     raw = os.environ.get("GO_FACTORY_RELAY_REQUEST_INTERVAL_SECONDS")
     try:
         interval = int(
-            raw if raw is not None else policy.get("relay_request_interval_seconds", 120)
+            raw if raw is not None else policy.get("relay_request_interval_seconds", 0)
         )
     except (TypeError, ValueError) as exc:
         raise FactoryError("Relay 上游请求间隔必须是整数") from exc
-    if not 1 <= interval <= 3600:
-        raise FactoryError("Relay 上游请求间隔必须在 1 到 3600 秒之间")
+    if not 0 <= interval <= 120:
+        raise FactoryError("Relay 会话内请求间隔必须在 0 到 120 秒之间")
     return interval
-
-
-def reserve_relay_upstream_request(now: float, interval_seconds: float) -> float:
-    """Atomically reserve one cross-process upstream forwarding time.
-
-    The shared SQLite row is committed before the caller sleeps. A crashed or
-    cancelled caller may therefore waste one reservation, but can never cause a
-    burst or a replay.
-    """
-    if not isinstance(now, (int, float)) or not isinstance(interval_seconds, (int, float)):
-        raise FactoryError("Relay 请求节流参数必须是数字")
-    if now < 0 or not 0 <= interval_seconds <= 3600:
-        raise FactoryError("Relay 请求节流参数超出安全范围")
-    STATE.mkdir(parents=True, exist_ok=True)
-    connection = sqlite3.connect(STATE / "queue.sqlite3", timeout=30)
-    connection.row_factory = sqlite3.Row
-    connection.execute("PRAGMA busy_timeout=30000")
-    try:
-        connection.execute("BEGIN IMMEDIATE")
-        connection.execute(
-            """
-            CREATE TABLE IF NOT EXISTS resource_rate_limits (
-                resource TEXT PRIMARY KEY,
-                next_allowed_at REAL NOT NULL,
-                updated_at REAL NOT NULL
-            )
-            """
-        )
-        row = connection.execute(
-            "SELECT next_allowed_at FROM resource_rate_limits WHERE resource=?",
-            ("relay_upstream_request",),
-        ).fetchone()
-        next_allowed_at = float(row["next_allowed_at"]) if row is not None else 0.0
-        reserved_at = max(float(now), next_allowed_at)
-        connection.execute(
-            """
-            INSERT INTO resource_rate_limits(resource, next_allowed_at, updated_at)
-            VALUES (?, ?, ?)
-            ON CONFLICT(resource) DO UPDATE SET
-                next_allowed_at=excluded.next_allowed_at,
-                updated_at=excluded.updated_at
-            """,
-            (
-                "relay_upstream_request",
-                reserved_at + float(interval_seconds),
-                float(now),
-            ),
-        )
-        connection.commit()
-        return reserved_at
-    except BaseException:
-        connection.rollback()
-        raise
-    finally:
-        connection.close()
-
-
-def extend_relay_upstream_cooldown(finished_at: float, interval_seconds: float) -> float:
-    """Atomically extend the shared cooldown from an upstream response close."""
-    if not isinstance(finished_at, (int, float)) or not isinstance(interval_seconds, (int, float)):
-        raise FactoryError("Relay 完成冷却参数必须是数字")
-    if finished_at < 0 or not 0 <= interval_seconds <= 3600:
-        raise FactoryError("Relay 完成冷却参数超出安全范围")
-    deadline = float(finished_at) + float(interval_seconds)
-    STATE.mkdir(parents=True, exist_ok=True)
-    connection = sqlite3.connect(STATE / "queue.sqlite3", timeout=30)
-    connection.row_factory = sqlite3.Row
-    connection.execute("PRAGMA busy_timeout=30000")
-    try:
-        connection.execute("BEGIN IMMEDIATE")
-        connection.execute(
-            """
-            CREATE TABLE IF NOT EXISTS resource_rate_limits (
-                resource TEXT PRIMARY KEY,
-                next_allowed_at REAL NOT NULL,
-                updated_at REAL NOT NULL
-            )
-            """
-        )
-        for resource in ("relay_upstream_request", "relay_upstream_completion_cooldown"):
-            row = connection.execute(
-                "SELECT next_allowed_at FROM resource_rate_limits WHERE resource=?",
-                (resource,),
-            ).fetchone()
-            next_allowed_at = max(
-                float(row["next_allowed_at"]) if row is not None else 0.0,
-                deadline,
-            )
-            connection.execute(
-                """
-                INSERT INTO resource_rate_limits(resource, next_allowed_at, updated_at)
-                VALUES (?, ?, ?)
-                ON CONFLICT(resource) DO UPDATE SET
-                    next_allowed_at=excluded.next_allowed_at,
-                    updated_at=excluded.updated_at
-                """,
-                (resource, next_allowed_at, float(finished_at)),
-            )
-        connection.commit()
-        return deadline
-    except BaseException:
-        connection.rollback()
-        raise
-    finally:
-        connection.close()
-
-
-def relay_upstream_completion_deadline() -> float:
-    """Read the response-completion deadline used by already-waiting reservations."""
-    STATE.mkdir(parents=True, exist_ok=True)
-    connection = sqlite3.connect(STATE / "queue.sqlite3", timeout=30)
-    connection.row_factory = sqlite3.Row
-    connection.execute("PRAGMA busy_timeout=30000")
-    try:
-        row = connection.execute(
-            "SELECT next_allowed_at FROM resource_rate_limits WHERE resource=?",
-            ("relay_upstream_completion_cooldown",),
-        ).fetchone()
-        return float(row["next_allowed_at"]) if row is not None else 0.0
-    except sqlite3.OperationalError as exc:
-        if "no such table" in str(exc).casefold():
-            return 0.0
-        raise
-    finally:
-        connection.close()
 
 
 def acquire_task_agent_resource_lease(
@@ -1120,11 +1013,11 @@ def acquire_task_agent_resource_lease(
     execution_timeout_seconds: int,
     wait_seconds: int | None = None,
 ) -> dict[str, Any]:
-    """Acquire one bounded CLI slot and apply the shared launch-stagger policy."""
+    """Acquire one bounded CLI capacity slot; independent sessions do not queue by default."""
     owner = validated_id(owner, "task_agent_resource_owner")
     policy = task_agent_resource_policy()
     maximum_wait = (
-        int(os.environ.get("GO_FACTORY_TASK_AGENT_SLOT_WAIT_SECONDS", "3600"))
+        int(os.environ.get("GO_FACTORY_TASK_AGENT_SLOT_WAIT_SECONDS", "0"))
         if wait_seconds is None
         else wait_seconds
     )
@@ -1147,10 +1040,17 @@ def acquire_task_agent_resource_lease(
             if existing is not None:
                 connection.rollback()
                 raise FactoryError("同一 run 已持有 Task Agent 全局资源租约")
-            limiter = connection.execute(
-                "SELECT next_allowed_at FROM resource_rate_limits WHERE resource='task_agent_launch'"
-            ).fetchone()
-            next_allowed_at = float(limiter["next_allowed_at"]) if limiter is not None else 0.0
+            if policy["cooldown_seconds"] > 0:
+                limiter = connection.execute(
+                    "SELECT next_allowed_at FROM resource_rate_limits WHERE resource='task_agent_launch'"
+                ).fetchone()
+                next_allowed_at = (
+                    float(limiter["next_allowed_at"]) if limiter is not None else 0.0
+                )
+            else:
+                # Zero cooldown means sessions launch independently; stale rows
+                # from older deployments must not serialize the current slots.
+                next_allowed_at = 0.0
             occupied = {
                 int(row["slot"])
                 for row in connection.execute(
@@ -2022,7 +1922,7 @@ def rejected_run_rerun_evidence(
             or rejection.get("artifact_bindings") != expected_rejection_bindings
             or load_json(previous_run_dir / "trajectory-audit.json").get("hard_pass") is not False
             or load_json(previous_run_dir / "submission-audit.json").get("hard_pass") is not False
-            or any(path.exists() for path in forbidden)
+            or any(_path_lexists(path) for path in forbidden)
         ):
             raise FactoryError("上一 run 的技术失败封存不完整或伪造了 collect/verify，禁止重跑")
         expected_gate_bindings = {
@@ -2039,8 +1939,16 @@ def rejected_run_rerun_evidence(
             raise FactoryError("上一 run 的技术失败拒收证明与 gate 不一致，禁止重跑")
     elif indeterminate_abandonment:
         abandonment_path = previous_run_dir / "indeterminate-abandonment.json"
-        abandonment = load_json(abandonment_path)
         launch_path = previous_run_dir / "task-agent-launch.json"
+        execute_path = previous_run_dir / "task-agent-execute.json"
+        for evidence_path, evidence_label in (
+            (abandonment_path, "indeterminate abandonment"),
+            (launch_path, "Task launch"),
+            (execute_path, "Task execute phase"),
+        ):
+            require_trusted_regular_file(evidence_path, evidence_label)
+            require_no_link_components(evidence_path, previous_run_dir, evidence_label)
+        abandonment = load_json(abandonment_path)
         forbidden = (
             previous_run_dir / "task-agent-collect.json",
             previous_run_dir / "verify.json",
@@ -2048,13 +1956,13 @@ def rejected_run_rerun_evidence(
         )
         expected_gate_bindings = {
             "indeterminate_abandonment_sha256": sha256_file(abandonment_path),
-            "task_agent_execute_sha256": sha256_file(previous_run_dir / "task-agent-execute.json"),
+            "task_agent_execute_sha256": sha256_file(execute_path),
             "task_agent_launch_sha256": sha256_file(launch_path),
         }
         expected_abandonment_bindings = {
             "launch_sha256": sha256_file(launch_path),
             "run_sha256": sha256_file(run_path),
-            "execute_phase_sha256": sha256_file(previous_run_dir / "task-agent-execute.json"),
+            "execute_phase_sha256": sha256_file(execute_path),
         }
         if (
             run.get("sample_id") != data["sample_id"]
@@ -2078,7 +1986,7 @@ def rejected_run_rerun_evidence(
                 abandonment.get("reason", {}).get("code")
             ]
             or gate.get("artifact_bindings") != expected_gate_bindings
-            or any(path.exists() for path in forbidden)
+            or any(_path_lexists(path) for path in forbidden)
         ):
             raise FactoryError("上一 run 的 indeterminate 废弃证明不完整，禁止重跑")
     else:
@@ -2145,10 +2053,10 @@ def validate_rejected_rerun_authorization(
 ) -> dict[str, Any] | None:
     """校验新 run 中的显式重跑授权；首个 run 返回 None。"""
     authorization_path = run_dir / "rejected-rerun-authorization.json"
-    if not authorization_path.is_file():
+    if not os.path.lexists(str(authorization_path)):
         return None
-    if is_link_or_reparse(authorization_path):
-        raise FactoryError("重跑授权不能是链接")
+    require_trusted_regular_file(authorization_path, "重跑授权")
+    require_no_link_components(authorization_path, run_dir, "重跑授权")
     authorization = load_json(authorization_path)
     previous_run_id = authorization.get("previous_run_id")
     if not isinstance(previous_run_id, str):
@@ -2603,11 +2511,33 @@ def text_hygiene_findings(
         for variant in variants:
             normalized_variant = normalized_hygiene_text(variant)[0]
             compact_variant = compact_hygiene_text(normalized_variant)
-            if any(normalized_variant in view for view in search_views):
+            single_token = re.fullmatch(r"[a-z0-9]+", normalized_variant) is not None
+            if single_token:
+                token_pattern = re.compile(
+                    rf"(?<![a-z0-9]){re.escape(normalized_variant)}(?![a-z0-9])"
+                )
+                matched = any(token_pattern.search(view) for view in search_views)
+                if not matched and len(normalized_variant) >= 4:
+                    separated_pattern = re.compile(
+                        r"(?<![a-z0-9])"
+                        + r"[^a-z0-9]+".join(re.escape(char) for char in normalized_variant)
+                        + r"(?![a-z0-9])"
+                    )
+                    matched = any(separated_pattern.search(view) for view in search_views)
+            elif any(normalized_variant in view for view in search_views):
                 matched = True
-            elif len(compact_variant) >= 4 and any(compact_variant in view for view in compact_views):
+            if (
+                not matched
+                and not single_token
+                and len(compact_variant) >= 4
+                and any(compact_variant in view for view in compact_views)
+            ):
                 matched = True
-            elif any(encoded in view for encoded in marker_encoded_forms(variant) for view in search_views):
+            if not matched and any(
+                encoded in view
+                for encoded in marker_encoded_forms(variant)
+                for view in search_views
+            ):
                 matched = True
             if matched:
                 break
@@ -2901,6 +2831,15 @@ def validate_manifest(data: dict[str, Any]) -> list[str]:
         errors.append("runner.type 必须是 docker 或 host")
     if runner.get("type") == "docker" and not isinstance(runner.get("image"), str):
         errors.append("docker runner 必须提供 image")
+    if runner.get("type") == "docker" and runner.get("user") not in (None, "65534:65534"):
+        errors.append("docker runner.user 只能使用固定的 65534:65534")
+    module_mode = runner.get("go111module")
+    if module_mode not in (None, "off"):
+        errors.append("runner.go111module 只允许省略或固定为 off")
+    if go_version.get("go_mod") == "none" and module_mode != "off":
+        errors.append("无 go.mod 的历史源码必须显式固定 runner.go111module=off")
+    if go_version.get("go_mod") != "none" and module_mode is not None:
+        errors.append("存在 go.mod 的源码禁止覆盖 GO111MODULE")
 
     query = required_str(data, "user_query", "user_query") or ""
     if query and not contains_chinese(query):
@@ -4047,6 +3986,23 @@ def is_link_or_reparse(path: Path) -> bool:
     )
 
 
+def require_trusted_regular_file(path: Path, label: str) -> Path:
+    """Require a present regular file without following a link/reparse identity."""
+    if (
+        not os.path.lexists(str(path))
+        or is_link_or_reparse(path)
+        or not path.is_file()
+    ):
+        raise FactoryError(f"{label} 必须是可信普通文件: {path}")
+    try:
+        info = path.lstat()
+    except OSError as exc:
+        raise FactoryError(f"{label} 无法 lstat: {path}") from exc
+    if not stat.S_ISREG(info.st_mode):
+        raise FactoryError(f"{label} 不是普通文件: {path}")
+    return path
+
+
 def require_no_link_components(path: Path, parent: Path, label: str) -> None:
     """拒绝 parent 到 path 之间任一已有 symlink/junction/reparse point。"""
     parent_absolute = parent.absolute()
@@ -4065,11 +4021,49 @@ def require_no_link_components(path: Path, parent: Path, label: str) -> None:
 
 
 def safe_remove_tree(path: Path, parent: Path) -> None:
-    if not inside(path, parent) or path.resolve() == parent.resolve():
+    path = path.absolute()
+    parent = parent.absolute()
+    try:
+        relative = path.relative_to(parent)
+    except ValueError as exc:
+        raise FactoryError(f"拒绝删除越界路径: {path}") from exc
+    if not relative.parts:
         raise FactoryError(f"拒绝删除越界路径: {path}")
-    if path.exists():
+    require_no_link_components(path, parent, "cleanup 删除目标")
+    if _path_lexists(path):
+        if is_link_or_reparse(path):
+            raise FactoryError(f"拒绝删除链接或 reparse cleanup 根: {path}")
+        try:
+            root_info = path.lstat()
+        except OSError as exc:
+            raise FactoryError(f"cleanup 删除目标无法 lstat: {path}") from exc
+        if not stat.S_ISDIR(root_info.st_mode):
+            raise FactoryError(f"cleanup 删除目标不是目录: {path}")
+
         def make_writable(function: Any, target: str, _error: Any) -> None:
-            os.chmod(target, stat.S_IWRITE)
+            target_path = Path(target)
+            try:
+                info = target_path.lstat()
+            except OSError:
+                raise
+            if target_path.is_symlink():
+                # Never chmod a link: chmod may follow it and mutate an object
+                # outside the cleanup root.  Deleting the directory entry is the
+                # only permitted recovery action.
+                os.unlink(target_path)
+                return
+            if is_link_or_reparse(target_path):
+                raise FactoryError(
+                    f"cleanup 删除失败路径是非符号链接 reparse point: {target_path}"
+                )
+            current_mode = stat.S_IMODE(info.st_mode)
+            if stat.S_ISDIR(info.st_mode):
+                safe_mode = current_mode | stat.S_IRUSR | stat.S_IWUSR | stat.S_IXUSR
+            elif stat.S_ISREG(info.st_mode):
+                safe_mode = current_mode | stat.S_IRUSR | stat.S_IWUSR
+            else:
+                raise FactoryError(f"cleanup 删除失败路径不是普通文件或目录: {target_path}")
+            os.chmod(target_path, safe_mode, follow_symlinks=False)
             function(target)
 
         try:
@@ -4851,11 +4845,34 @@ def ensure_slot_clean_before_next_sample(
         if manifest_path != expected_manifest.resolve(strict=False):
             raise FactoryError("controller slot lifecycle 的上一题 manifest 路径越界")
         previous_data = load_json(manifest_path)
-        if (
-            previous_data.get("sample_id") != previous_sample
-            or manifest_fingerprint(previous_data) != record.get("manifest_sha256")
-        ):
+        if previous_data.get("sample_id") != previous_sample:
             raise FactoryError("controller slot lifecycle 的上一题 manifest 已漂移")
+        if manifest_fingerprint(previous_data) != record.get("manifest_sha256"):
+            configured_definitions = os.environ.get(
+                "GO_FACTORY_SAMPLE_DEFINITIONS_ROOT"
+            )
+            definitions_root = Path(
+                configured_definitions or (ROOT / "samples")
+            ).expanduser().absolute()
+            definition_path = definitions_root / previous_sample / "manifest.json"
+            if (
+                not definition_path.is_file()
+                or is_link_or_reparse(definition_path)
+            ):
+                raise FactoryError("controller slot lifecycle 的上一题 manifest 已漂移")
+            require_no_link_components(
+                definition_path, definitions_root, "上一题样本定义 manifest"
+            )
+            definition_data = load_json(definition_path)
+            if (
+                definition_data.get("sample_id") != previous_sample
+                or manifest_fingerprint(definition_data)
+                != record.get("manifest_sha256")
+                or preparation_fingerprint(definition_data)
+                != preparation_fingerprint(previous_data)
+            ):
+                raise FactoryError("controller slot lifecycle 的上一题 manifest 已漂移")
+            previous_data = definition_data
         previous_run = latest_run(previous_sample)
         if previous_run.name != previous_run_id:
             raise FactoryError("controller slot lifecycle 不是上一题的最新 run")
@@ -4870,6 +4887,7 @@ def ensure_slot_clean_before_next_sample(
         completed = {
             **record,
             "status": "clean",
+            "cleanup_requirement_sha256": sha256_file(path),
             "cleanup_receipt": str(receipt),
             "cleanup_receipt_sha256": sha256_file(receipt),
             "cleaned_at": utc_now(),
@@ -4884,6 +4902,12 @@ def ensure_slot_clean_before_next_sample(
 def _prepare_impl(data: dict[str, Any], force: bool) -> dict[str, Any]:
     ensure_slot_clean_before_next_sample(str(data.get("sample_id") or ""))
     require_valid(data)
+    # ``--force`` may rebuild the bytes for the same frozen task, but it must
+    # never turn an existing sample id into a different acceptance contract.
+    # Check before removing any prepared state so a changed prompt, gold field,
+    # runner or publication policy cannot erase the evidence that would expose
+    # the drift.
+    require_frozen_prepared_manifest(data)
     require_automated_source_policy(data)
     root = sample_state(data)
     reserved_empty_root = False
@@ -5156,7 +5180,9 @@ def prepare(data: dict[str, Any], force: bool) -> dict[str, Any]:
 
 def refresh_upstream_attestation(data: dict[str, Any]) -> dict[str, Any]:
     """仅刷新 GitHub exact-fetch 证明，不运行校准、任务 Agent、QC 或导出。"""
+    require_valid(data)
     require_automated_source_policy(data)
+    require_frozen_prepared_manifest(data)
     state = sample_state(data)
     prepared_path = state / "prepared.json"
     stored_manifest_path = state / "manifest.json"
@@ -5222,6 +5248,46 @@ def refresh_upstream_attestation(data: dict[str, Any]) -> dict[str, Any]:
     }
 
 
+def require_frozen_prepared_manifest(data: dict[str, Any]) -> dict[str, Any] | None:
+    """Require the complete manifest identity to remain immutable after prepare.
+
+    Runtime limits, gold metadata, success criteria and publication policy all
+    affect acceptance or delivery.  They therefore freeze together with the
+    source and prompt.  A rejected run may start again only from the same exact
+    manifest; changing any field requires a new sample identity and fresh
+    preparation before a CLI authorization exists.
+    """
+    state = sample_state(data)
+    manifest_path = state / "manifest.json"
+    prepared_path = state / "prepared.json"
+    if not os.path.lexists(str(manifest_path)) and not os.path.lexists(str(prepared_path)):
+        return None
+    for label, path in (("manifest", manifest_path), ("prepared", prepared_path)):
+        require_trusted_regular_file(path, f"已 prepare 样本的 {label}")
+        require_no_link_components(path, state, f"已 prepare 样本的 {label}")
+
+    stored = load_json(manifest_path)
+    prepared = load_json(prepared_path)
+    current_sha = manifest_fingerprint(data)
+    stored_sha = manifest_fingerprint(stored)
+    preparation_sha = preparation_fingerprint(data)
+    prompt_sha = hashlib.sha256(agent_prompt(data).encode("utf-8")).hexdigest()
+    if (
+        stored_sha != current_sha
+        or prepared.get("manifest_sha256") != current_sha
+        or prepared.get("preparation_sha256") not in {None, preparation_sha}
+        or prepared.get("prompt_sha256") not in {None, prompt_sha}
+    ):
+        raise FactoryError(
+            "完整 manifest 已在 prepare 时冻结；任何字段变更都必须使用新 sample_id 重新准备"
+        )
+    return {
+        "manifest_sha256": current_sha,
+        "preparation_sha256": preparation_sha,
+        "prompt_sha256": prompt_sha,
+    }
+
+
 def command_in_runner(
     command: str,
     workspace: Path,
@@ -5237,6 +5303,10 @@ def command_in_runner(
         if runner.get("network", "none") != "none":
             raise FactoryError("生产验证只允许 network=none 的 Docker runner")
         container_name = "go-factory-" + hashlib.sha1(os.urandom(16)).hexdigest()[:16]
+        configured_user = runner.get("user")
+        if configured_user not in (None, "65534:65534"):
+            raise FactoryError("docker runner user 只能使用固定的 65534:65534")
+        container_user = "65534:65534"
         args = [
             "docker", "run", "--rm", "--name", container_name,
             "--network", "none",
@@ -5244,7 +5314,7 @@ def command_in_runner(
             "--cap-drop", "ALL",
             "--security-opt", "no-new-privileges",
             "--pids-limit", str(runner.get("pids_limit", 256)),
-            "--user", str(runner.get("user", "65534:65534")),
+            "--user", container_user,
             "--tmpfs", "/tmp:rw,exec,nosuid,nodev,mode=1777",
             "--tmpfs", "/cache:rw,exec,nosuid,nodev,mode=1777",
             "-e", "GOTOOLCHAIN=local",
@@ -5258,6 +5328,8 @@ def command_in_runner(
             "--mount", f"type=bind,source={workspace.resolve()},target=/workspace,readonly",
             "-w", "/workspace",
         ]
+        if runner.get("go111module") == "off":
+            args += ["-e", "GO111MODULE=off"]
         if runner.get("memory"):
             args += ["--memory", str(runner["memory"])]
         if runner.get("cpus"):
@@ -5340,10 +5412,82 @@ def docker_isolation_complete(result: dict[str, Any]) -> bool:
     return isinstance(isolation, dict) and bool(isolation) and all(value is True for value in isolation.values())
 
 
-def batched_go_test_command(command: str, repeat: int) -> str:
-    """Convert one cache-disabled go test command into one JSON count batch."""
+def secure_disposable_scratch_root(root: Path) -> None:
+    """Keep protected disposable copies private from other host users."""
+    if os.name != "posix":
+        return
+    if is_link_or_reparse(root):
+        raise FactoryError("一次性验证父目录不能是链接或 reparse point")
+    info = root.lstat()
+    if not stat.S_ISDIR(info.st_mode):
+        raise FactoryError("一次性验证父目录不是普通目录")
+    geteuid = getattr(os, "geteuid", None)
+    if callable(geteuid) and info.st_uid != geteuid():
+        raise FactoryError("一次性验证父目录不属于当前有效用户")
+    os.chmod(root, stat.S_IRUSR | stat.S_IWUSR | stat.S_IXUSR)
+    secured = root.lstat()
+    if stat.S_IMODE(secured.st_mode) != 0o700:
+        raise FactoryError("一次性验证父目录无法收紧为 0700")
+
+
+def make_disposable_runner_tree_readable(root: Path) -> None:
+    """Expose one disposable bind tree read-only to an unprivileged container.
+
+    The controlled scratch parent remains private (0700). Docker bind-mounts the
+    child directly, so only that fresh copy needs read/traverse bits. Canonical
+    source trees and protected controller material are never chmodded.
+    """
+    if os.name != "posix":
+        return
+    parent = root.parent
+    secure_disposable_scratch_root(parent)
+    if is_link_or_reparse(root):
+        raise FactoryError("一次性验证目录不能是链接或 reparse point")
+    root_info = root.lstat()
+    if not stat.S_ISDIR(root_info.st_mode):
+        raise FactoryError("一次性验证目录不是普通目录")
+    entries = _tree_entries_without_following_links(root, exclude_root_git=False)
+    for path in (root, *entries):
+        info = path.lstat()
+        reparse = bool(
+            getattr(info, "st_file_attributes", 0)
+            & getattr(stat, "FILE_ATTRIBUTE_REPARSE_POINT", 0)
+        )
+        if path.is_symlink() or reparse:
+            raise FactoryError("一次性验证目录包含链接或 reparse point")
+        mode = stat.S_IMODE(info.st_mode)
+        if stat.S_ISDIR(info.st_mode):
+            os.chmod(path, mode | stat.S_IRGRP | stat.S_IROTH | stat.S_IXGRP | stat.S_IXOTH)
+        elif stat.S_ISREG(info.st_mode):
+            readable_mode = mode | stat.S_IRGRP | stat.S_IROTH
+            if mode & (stat.S_IXUSR | stat.S_IXGRP | stat.S_IXOTH):
+                readable_mode |= stat.S_IXGRP | stat.S_IXOTH
+            os.chmod(path, readable_mode)
+        else:
+            raise FactoryError("一次性验证目录包含非常规文件")
+
+
+def batched_go_test_command(
+    command: str,
+    repeat: int,
+    *,
+    boundary_nonce: str,
+) -> str:
+    """Wrap one direct ``go test`` in a single-container process loop.
+
+    Each repetition remains ``-count=1`` and therefore gets its own test
+    process.  The shell emits nonce-bound start/end records outside the
+    ``go test -json`` stream.  Test output cannot impersonate those records:
+    test2json serializes it inside an ``Output`` field rather than writing a
+    second top-level JSON object.
+    """
     if repeat < 2:
         raise FactoryError("批量 go test 的 repeat 必须至少为 2")
+    if (
+        not isinstance(boundary_nonce, str)
+        or re.fullmatch(r"[0-9a-f]{64}", boundary_nonce) is None
+    ):
+        raise FactoryError("批量 go test 的边界 nonce 必须是 64 位小写十六进制值")
     try:
         tokens = list(shlex.split(command, posix=True))
     except ValueError as exc:
@@ -5351,135 +5495,218 @@ def batched_go_test_command(command: str, repeat: int) -> str:
     if tokens[:2] != ["go", "test"]:
         raise FactoryError("20 次批量复现只接受直接的 go test 命令")
     rewritten: list[str] = []
-    count_replaced = False
+    count_seen = False
     index = 0
     while index < len(tokens):
         token = tokens[index]
         if token == "-count" and index + 1 < len(tokens):
-            if tokens[index + 1] != "1" or count_replaced:
+            if tokens[index + 1] != "1" or count_seen:
                 raise FactoryError("批量 go test 要求输入命令只含一个 -count=1")
-            rewritten.extend(["-count", str(repeat)])
-            count_replaced = True
+            rewritten.extend(["-count", "1"])
+            count_seen = True
             index += 2
             continue
         if token.startswith("-count="):
-            if token != "-count=1" or count_replaced:
+            if token != "-count=1" or count_seen:
                 raise FactoryError("批量 go test 要求输入命令只含一个 -count=1")
-            rewritten.append(f"-count={repeat}")
-            count_replaced = True
+            rewritten.append("-count=1")
+            count_seen = True
             index += 1
             continue
         rewritten.append(token)
         index += 1
-    if not count_replaced:
+    if not count_seen:
         raise FactoryError("批量 go test 输入命令缺少 -count=1")
-    if "-json" not in rewritten:
+    json_count = rewritten.count("-json")
+    if json_count > 1:
+        raise FactoryError("批量 go test 输入命令不能重复声明 -json")
+    if json_count == 0:
         rewritten.insert(2, "-json")
-    return shlex.join(rewritten)
+    go_command = shlex.join(rewritten)
+    start_format = (
+        '{"FactoryBoundary":"' + boundary_nonce
+        + '","Iteration":%s,"Phase":"start"}\\n'
+    )
+    end_format = (
+        '{"FactoryBoundary":"' + boundary_nonce
+        + '","Iteration":%s,"Phase":"end","ReturnCode":%s}\\n'
+    )
+    return (
+        "factory_status=0; factory_iteration=1; "
+        f'while [ "$factory_iteration" -le {repeat} ]; do '
+        f"printf {shlex.quote(start_format)} \"$factory_iteration\"; "
+        f"{go_command}; factory_rc=$?; "
+        f"printf {shlex.quote(end_format)} \"$factory_iteration\" \"$factory_rc\"; "
+        'if [ "$factory_rc" -ne 0 ]; then factory_status=1; fi; '
+        'factory_iteration=$((factory_iteration + 1)); '
+        'done; exit "$factory_status"'
+    )
 
 
-def parse_go_test_json_batch(stdout: str, repeat: int) -> dict[str, Any]:
-    """Derive every repetition from Go's raw JSON test events.
+def parse_go_test_json_batch(
+    stdout: str,
+    repeat: int,
+    *,
+    boundary_nonce: str,
+) -> dict[str, Any]:
+    """Reconstruct independent test processes from nonce-bound raw stdout."""
+    if repeat < 2:
+        raise FactoryError("批量 go test 的 repeat 必须至少为 2")
+    if (
+        not isinstance(boundary_nonce, str)
+        or re.fullmatch(r"[0-9a-f]{64}", boundary_nonce) is None
+    ):
+        raise FactoryError("批量 go test 的边界 nonce 无效")
+    if not stdout or not stdout.endswith("\n"):
+        raise FactoryError("批量 go test 原始 stdout 缺少完整的末尾换行")
 
-    ``go test -count=N -json`` compiles a package once and emits a distinct
-    run/terminal event for every selected top-level test in every repetition.
-    We bind repetition ``i`` to the i-th terminal event of each selected test.
-    This proves N/N without copying one process return code N times.
-    """
-    events: list[dict[str, Any]] = []
-    for line_number, line in enumerate(stdout.splitlines(), start=1):
-        if not line.strip():
-            continue
+    iteration_events: list[list[dict[str, Any]]] = []
+    iteration_raw_chunks: list[str] = []
+    iteration_returncodes: list[int] = []
+    current_events: list[dict[str, Any]] | None = None
+    current_raw: list[str] = []
+    expected_iteration = 1
+
+    for line_number, raw_line in enumerate(stdout.splitlines(keepends=True), start=1):
+        line = raw_line.rstrip("\r\n")
+        if not line:
+            raise FactoryError(f"批量 go test 原始 stdout 第 {line_number} 行为空")
         try:
-            event = json.loads(line)
+            record = json.loads(line)
         except json.JSONDecodeError as exc:
             raise FactoryError(
-                f"go test -json 第 {line_number} 行不是完整 JSON 事件"
+                f"go test -json 第 {line_number} 行不是完整 JSON 记录"
             ) from exc
-        if not isinstance(event, dict) or not isinstance(event.get("Action"), str):
+        if not isinstance(record, dict):
+            raise FactoryError(f"go test -json 第 {line_number} 行不是对象")
+
+        if "FactoryBoundary" in record:
+            if record.get("FactoryBoundary") != boundary_nonce:
+                raise FactoryError("批量 go test 原始边界 nonce 不一致")
+            phase = record.get("Phase")
+            iteration = record.get("Iteration")
+            if isinstance(iteration, bool) or not isinstance(iteration, int):
+                raise FactoryError("批量 go test 原始边界 iteration 无效")
+            if phase == "start":
+                if set(record) != {"FactoryBoundary", "Iteration", "Phase"}:
+                    raise FactoryError("批量 go test start 边界字段不规范")
+                if current_events is not None or iteration != expected_iteration:
+                    raise FactoryError("批量 go test start 边界顺序不连续")
+                current_events = []
+                current_raw = [raw_line]
+                continue
+            if phase == "end":
+                if set(record) != {
+                    "FactoryBoundary", "Iteration", "Phase", "ReturnCode",
+                }:
+                    raise FactoryError("批量 go test end 边界字段不规范")
+                returncode = record.get("ReturnCode")
+                if (
+                    current_events is None
+                    or iteration != expected_iteration
+                    or isinstance(returncode, bool)
+                    or not isinstance(returncode, int)
+                    or not 0 <= returncode <= 255
+                ):
+                    raise FactoryError("批量 go test end 边界顺序或返回码无效")
+                if not current_events:
+                    raise FactoryError(
+                        f"批量 go test 第 {expected_iteration} 轮没有 go test -json 事件"
+                    )
+                current_raw.append(raw_line)
+                iteration_events.append(current_events)
+                iteration_raw_chunks.append("".join(current_raw))
+                iteration_returncodes.append(returncode)
+                current_events = None
+                current_raw = []
+                expected_iteration += 1
+                continue
+            raise FactoryError("批量 go test 原始边界 phase 无效")
+
+        if current_events is None:
+            raise FactoryError("go test -json 事件出现在迭代边界之外")
+        if not isinstance(record.get("Action"), str):
             raise FactoryError("go test -json 包含无效事件")
-        events.append(event)
-    if not events:
-        raise FactoryError("go test -json 没有产生事件")
+        current_events.append(record)
+        current_raw.append(raw_line)
 
-    top_level_tests = sorted({
-        str(event["Test"])
-        for event in events
-        if isinstance(event.get("Test"), str)
-        and event["Test"]
-        and "/" not in event["Test"]
-        and event.get("Action") == "run"
-    })
-    if not top_level_tests:
-        raise FactoryError("go test -count 批次没有运行任何顶层测试")
-    run_counts = {name: 0 for name in top_level_tests}
-    terminal: dict[str, list[str]] = {name: [] for name in top_level_tests}
-    current_iteration = {name: -1 for name in top_level_tests}
-    active = {name: False for name in top_level_tests}
-    outputs: list[list[str]] = [[] for _ in range(repeat)]
-    package_outputs: list[str] = []
-    package_terminal: list[str] = []
-
-    for event in events:
-        action = event.get("Action")
-        test_value = event.get("Test")
-        if isinstance(test_value, str) and test_value:
-            root_test = test_value.split("/", 1)[0]
-            if root_test in run_counts:
-                if action == "run" and test_value == root_test:
-                    if active[root_test] or run_counts[root_test] >= repeat:
-                        raise FactoryError(
-                            f"go test -json 的顶层测试事件顺序无效: {root_test} 重复 run"
-                        )
-                    current_iteration[root_test] += 1
-                    run_counts[root_test] += 1
-                    active[root_test] = True
-                output = event.get("Output")
-                iteration = current_iteration[root_test]
-                if isinstance(output, str) and 0 <= iteration < repeat:
-                    outputs[iteration].append(output)
-                if test_value == root_test and action in {"pass", "fail", "skip"}:
-                    if not active[root_test]:
-                        raise FactoryError(
-                            f"go test -json 的顶层测试事件顺序无效: {root_test} 无 run 终态"
-                        )
-                    terminal[root_test].append(str(action))
-                    active[root_test] = False
-        else:
-            output = event.get("Output")
-            if isinstance(output, str):
-                package_outputs.append(output)
-            if action in {"pass", "fail"}:
-                package_terminal.append(str(action))
-
-    for name in top_level_tests:
-        if active[name] or run_counts[name] != repeat or len(terminal[name]) != repeat:
-            raise FactoryError(
-                "go test -count 批次没有为每个顶层测试产生精确的重复事件: "
-                f"{name} run={run_counts[name]} terminal={len(terminal[name])} expected={repeat}"
-            )
-    iteration_passed = [
-        all(terminal[name][index] == "pass" for name in top_level_tests)
-        for index in range(repeat)
-    ]
-    expected_package_terminal = "pass" if all(iteration_passed) else "fail"
-    if package_terminal != [expected_package_terminal]:
+    if current_events is not None:
+        raise FactoryError("批量 go test 最后一轮缺少 end 边界")
+    if expected_iteration != repeat + 1 or len(iteration_events) != repeat:
         raise FactoryError(
-            "go test -json 包级终态与逐轮测试终态矛盾: "
-            f"actual={package_terminal} expected={[expected_package_terminal]}"
+            "批量 go test 原始边界没有恰好覆盖所有迭代: "
+            f"actual={len(iteration_events)} expected={repeat}"
         )
-    # Package-level FAIL/ok lines describe the whole batch. Keep them only in
-    # the first representative output so delivery remains truthful and concise.
-    if package_outputs:
-        outputs[0].extend(package_outputs)
+
+    iteration_passed: list[bool] = []
+    iteration_output: list[str] = []
+    top_level_tests: set[str] = set()
+    expected_top_level_tests: set[str] | None = None
+    run_counts: dict[str, int] = {}
+    terminal_actions: dict[str, list[str]] = {}
+    for index, (events, returncode) in enumerate(
+        zip(iteration_events, iteration_returncodes), start=1,
+    ):
+        actions = [str(event["Action"]) for event in events]
+        package_terminals = [
+            str(event["Action"])
+            for event in events
+            if not event.get("Test") and event.get("Action") in {"pass", "fail", "skip"}
+        ]
+        if returncode == 0:
+            if not package_terminals or any(action == "fail" for action in actions):
+                raise FactoryError(
+                    f"批量 go test 第 {index} 轮零返回码缺少可信包级成功终态"
+                )
+        elif "fail" not in actions:
+            raise FactoryError(
+                f"批量 go test 第 {index} 轮非零返回码缺少 go test 失败事件"
+            )
+        iteration_passed.append(returncode == 0)
+        iteration_output.append("".join(
+            str(event["Output"])
+            for event in events
+            if isinstance(event.get("Output"), str)
+        ))
+        current_top_level_tests: set[str] = set()
+        for event in events:
+            test_value = event.get("Test")
+            if not isinstance(test_value, str) or not test_value or "/" in test_value:
+                continue
+            if event.get("Action") == "run":
+                top_level_tests.add(test_value)
+                current_top_level_tests.add(test_value)
+                run_counts[test_value] = run_counts.get(test_value, 0) + 1
+            if event.get("Action") in {"pass", "fail", "skip"}:
+                terminal_actions.setdefault(test_value, []).append(str(event["Action"]))
+        if not current_top_level_tests:
+            raise FactoryError(
+                f"批量 go test 第 {index} 轮没有运行任何顶层测试"
+            )
+        if expected_top_level_tests is None:
+            expected_top_level_tests = current_top_level_tests
+        elif current_top_level_tests != expected_top_level_tests:
+            raise FactoryError(
+                f"批量 go test 第 {index} 轮运行的顶层测试集合发生漂移"
+            )
+
     return {
-        "top_level_tests": top_level_tests,
-        "run_counts": run_counts,
-        "terminal_actions": terminal,
+        "top_level_tests": sorted(top_level_tests),
+        "run_counts": {name: run_counts[name] for name in sorted(run_counts)},
+        "terminal_actions": {
+            name: terminal_actions[name] for name in sorted(terminal_actions)
+        },
         "iteration_passed": iteration_passed,
-        "iteration_output": ["".join(parts) for parts in outputs],
-        "event_count": len(events),
-        "package_terminal_action": package_terminal[0],
+        "iteration_returncodes": iteration_returncodes,
+        "iteration_output": iteration_output,
+        "iteration_event_counts": [len(events) for events in iteration_events],
+        "iteration_raw_sha256": [
+            hashlib.sha256(chunk.encode("utf-8")).hexdigest()
+            for chunk in iteration_raw_chunks
+        ],
+        "event_count": sum(len(events) for events in iteration_events),
+        "boundary_count": repeat * 2,
+        "package_terminal_action": "pass" if all(iteration_passed) else "fail",
     }
 
 
@@ -5502,11 +5729,6 @@ def validate_batched_go_test_evidence(
             "errors": [f"批量证据必须恰好展开 {repeat} 轮"],
             "reparsed_iteration_count": 0,
         }
-    try:
-        expected_command = batched_go_test_command(command, repeat)
-    except FactoryError as exc:
-        return {"valid": False, "errors": [str(exc)], "reparsed_iteration_count": 0}
-
     command_results: list[dict[str, Any]] = []
     for index, attempt in enumerate(attempts, start=1):
         if not isinstance(attempt, dict):
@@ -5519,10 +5741,12 @@ def validate_batched_go_test_evidence(
         command_results.append(commands[0])
         if attempt.get("iteration") != index:
             reject(f"第 {index} 轮 iteration 不连续")
-        if attempt.get("execution_mode") != "go-test-count-json-batch":
+        if attempt.get("execution_mode") != "go-test-process-loop-json-batch":
             reject(f"第 {index} 轮 execution_mode 无效")
         if attempt.get("batch_invocation_count") != 1:
             reject(f"第 {index} 轮没有绑定唯一批量调用")
+        if attempt.get("batch_process_count") != repeat:
+            reject(f"第 {index} 轮没有绑定完整的独立 go test 进程数")
         if attempt.get("passed") is not expected_passed or attempt.get("commands_passed") is not expected_passed:
             reject(f"第 {index} 轮汇总结果与预期不符")
         if attempt.get("source_unchanged") is not True:
@@ -5532,6 +5756,17 @@ def validate_batched_go_test_evidence(
 
     if len(command_results) != repeat:
         return {"valid": False, "errors": errors, "reparsed_iteration_count": 0}
+
+    boundary_nonce = command_results[0].get("batch_boundary_nonce")
+    try:
+        expected_command = batched_go_test_command(
+            command,
+            repeat,
+            boundary_nonce=str(boundary_nonce or ""),
+        )
+    except FactoryError as exc:
+        reject(str(exc))
+        expected_command = ""
 
     raw_holders = [
         result for result in command_results
@@ -5548,11 +5783,12 @@ def validate_batched_go_test_evidence(
 
     raw_sha256 = hashlib.sha256(raw_stdout.encode("utf-8")).hexdigest()
     stable_attempt_fields = (
-        "batch_execution_sha256", "batch_event_count", "batch_top_level_tests",
+        "batch_execution_sha256", "batch_event_count", "batch_boundary_count",
+        "batch_iteration_event_counts", "batch_top_level_tests",
         "source_hash", "before_hash", "after_hash",
     )
     stable_command_fields = (
-        "args", "batch_command", "batch_raw_stdout_sha256", "batch_repeat",
+        "args", "batch_boundary_nonce", "batch_command", "batch_raw_stdout_sha256", "batch_repeat",
         "batch_returncode", "command", "docker_isolation", "docker_resource_lease",
         "finished_at", "started_at", "stderr", "timed_out",
     )
@@ -5567,12 +5803,14 @@ def validate_batched_go_test_evidence(
         reject("batch_iteration 必须恰好覆盖 1..repeat")
     if any(result.get("batch_repeat") != repeat for result in command_results):
         reject("batch_repeat 与 manifest 重复次数不一致")
+    if any(result.get("batch_boundary_nonce") != boundary_nonce for result in command_results):
+        reject("批量边界 nonce 在逐轮展开中漂移")
     if any(
         result.get("batch_command") != expected_command
         or result.get("command") != expected_command
         for result in command_results
     ):
-        reject("批量命令不是 manifest focused 命令的 -json/-count 重写")
+        reject("批量命令不是 manifest focused 命令的冻结进程循环")
     if any(result.get("batch_raw_stdout_sha256") != raw_sha256 for result in command_results):
         reject("批量原始 stdout SHA-256 不一致")
     if any(result.get("timed_out") is not False for result in command_results):
@@ -5592,7 +5830,7 @@ def validate_batched_go_test_evidence(
         if len(mounts) != 1 or not mounts[0].endswith(",readonly"):
             reject("批量 docker argv 缺少唯一只读 workspace mount")
         if len(args) < 3 or args[-3:] != ["sh", "-c", expected_command]:
-            reject("批量 docker argv 没有直接执行冻结命令")
+            reject("批量 docker argv 没有直接执行冻结的进程循环")
     lease = command_results[0].get("docker_resource_lease")
     if not isinstance(lease, dict) or lease.get("resource") != "docker" or lease.get("released") is not True:
         reject("批量 Docker 资源租约没有闭合")
@@ -5600,7 +5838,11 @@ def validate_batched_go_test_evidence(
         reject("批量 Docker 隔离位不完整")
 
     try:
-        parsed = parse_go_test_json_batch(raw_stdout, repeat)
+        parsed = parse_go_test_json_batch(
+            raw_stdout,
+            repeat,
+            boundary_nonce=str(boundary_nonce or ""),
+        )
     except FactoryError as exc:
         reject(str(exc))
         parsed = None
@@ -5609,6 +5851,10 @@ def validate_batched_go_test_evidence(
             reject("原始 go test JSON 的逐轮结果与预期不符")
         if attempts[0].get("batch_event_count") != parsed["event_count"]:
             reject("batch_event_count 与原始 JSON 不一致")
+        if attempts[0].get("batch_boundary_count") != parsed["boundary_count"]:
+            reject("batch_boundary_count 与原始边界不一致")
+        if attempts[0].get("batch_iteration_event_counts") != parsed["iteration_event_counts"]:
+            reject("batch_iteration_event_counts 与原始 JSON 不一致")
         if attempts[0].get("batch_top_level_tests") != parsed["top_level_tests"]:
             reject("batch_top_level_tests 与原始 JSON 不一致")
         for index, (attempt, result) in enumerate(zip(attempts, command_results)):
@@ -5616,9 +5862,11 @@ def validate_batched_go_test_evidence(
             if (
                 attempt.get("passed") is not passed
                 or attempt.get("commands_passed") is not passed
-                or result.get("returncode") != (0 if passed else 1)
+                or result.get("returncode") != parsed["iteration_returncodes"][index]
                 or result.get("stdout") != parsed["iteration_output"][index]
-                or result.get("output_source") != "go-test-json-output-events"
+                or result.get("batch_iteration_event_count") != parsed["iteration_event_counts"][index]
+                or result.get("batch_iteration_raw_sha256") != parsed["iteration_raw_sha256"][index]
+                or result.get("output_source") != "go-test-process-json-events"
             ):
                 reject(f"第 {index + 1} 轮展开结果与原始 JSON 不一致")
         expected_batch_returncode = 0 if all(parsed["iteration_passed"]) else 1
@@ -5671,6 +5919,7 @@ def run_fresh_suite(
             raise FactoryError("20 次目标复现必须由一条直接 go test 命令批量执行")
         source_hash = tree_hash(source)
         scratch_root.mkdir(parents=True, exist_ok=True)
+        secure_disposable_scratch_root(scratch_root)
         target = scratch_root / f"{suite_name}-batch-{hashlib.sha1(os.urandom(8)).hexdigest()[:8]}"
         try:
             shutil.copytree(source, target, ignore=shutil.ignore_patterns(".git"))
@@ -5699,8 +5948,15 @@ def run_fresh_suite(
                     }
             elif protected_test_mode is not None:
                 raise FactoryError("未提供 C 测试束时禁止声明注入模式")
+            if runner.get("type") == "docker":
+                make_disposable_runner_tree_readable(target)
             before_hash = tree_hash(target)
-            batch_command = batched_go_test_command(commands[0], repeat)
+            boundary_nonce = secrets.token_hex(32)
+            batch_command = batched_go_test_command(
+                commands[0],
+                repeat,
+                boundary_nonce=boundary_nonce,
+            )
             batch_results = run_suite(
                 [batch_command], target, runner, allow_host_exec=allow_host_exec
             )
@@ -5709,14 +5965,14 @@ def run_fresh_suite(
             batch_result = batch_results[0]
             if batch_result.get("timed_out"):
                 raise FactoryError("批量 go test 超时，无法证明 20 次结果")
-            parsed = parse_go_test_json_batch(str(batch_result.get("stdout") or ""), repeat)
+            parsed = parse_go_test_json_batch(
+                str(batch_result.get("stdout") or ""),
+                repeat,
+                boundary_nonce=boundary_nonce,
+            )
             expected_batch_returncode = 0 if all(parsed["iteration_passed"]) else 1
             actual_batch_returncode = batch_result.get("returncode")
-            if (
-                actual_batch_returncode == 0
-            ) != (
-                expected_batch_returncode == 0
-            ):
+            if actual_batch_returncode != expected_batch_returncode:
                 raise FactoryError("go test 批次返回码与逐轮 JSON 终态矛盾")
             after_hash = tree_hash(target)
             source_unchanged = tree_hash(source) == source_hash and before_hash == after_hash
@@ -5739,15 +5995,18 @@ def run_fresh_suite(
             for index, passed in enumerate(parsed["iteration_passed"]):
                 command_result = {
                     **batch_result,
-                    "returncode": 0 if passed else 1,
+                    "returncode": parsed["iteration_returncodes"][index],
                     "stdout": parsed["iteration_output"][index],
                     "batch_returncode": actual_batch_returncode,
                     "batch_raw_stdout_sha256": hashlib.sha256(raw_stdout.encode("utf-8")).hexdigest(),
                     "batch_raw_stdout": raw_stdout if index == 0 else None,
+                    "batch_boundary_nonce": boundary_nonce,
                     "batch_command": batch_command,
                     "batch_repeat": repeat,
                     "batch_iteration": index + 1,
-                    "output_source": "go-test-json-output-events",
+                    "batch_iteration_event_count": parsed["iteration_event_counts"][index],
+                    "batch_iteration_raw_sha256": parsed["iteration_raw_sha256"][index],
+                    "output_source": "go-test-process-json-events",
                 }
                 attempts.append({
                     "iteration": index + 1,
@@ -5765,10 +6024,13 @@ def run_fresh_suite(
                     "injected_public_test_paths": injection.get("public_test_paths") if injection else [],
                     "injected_path_set_exact": bool(injection and injection.get("injected_path_set_exact") is True),
                     "injected_fix_blobs_exact": bool(injection and injection.get("injected_fix_blobs_exact") is True),
-                    "execution_mode": "go-test-count-json-batch",
+                    "execution_mode": "go-test-process-loop-json-batch",
                     "batch_invocation_count": 1,
+                    "batch_process_count": repeat,
                     "batch_execution_sha256": batch_sha256,
                     "batch_event_count": parsed["event_count"],
+                    "batch_boundary_count": parsed["boundary_count"],
+                    "batch_iteration_event_counts": parsed["iteration_event_counts"],
                     "batch_top_level_tests": parsed["top_level_tests"],
                     "commands": [command_result],
                 })
@@ -5778,6 +6040,7 @@ def run_fresh_suite(
 
     source_hash = tree_hash(source)
     scratch_root.mkdir(parents=True, exist_ok=True)
+    secure_disposable_scratch_root(scratch_root)
     attempts: list[dict[str, Any]] = []
     for index in range(repeat):
         target = scratch_root / f"{suite_name}-{index + 1:03d}-{hashlib.sha1(os.urandom(8)).hexdigest()[:8]}"
@@ -5815,6 +6078,8 @@ def run_fresh_suite(
                     }
             elif protected_test_mode is not None:
                 raise FactoryError("未提供 C 测试束时禁止声明注入模式")
+            if runner.get("type") == "docker":
+                make_disposable_runner_tree_readable(target)
             before_hash = tree_hash(target)
             results = run_suite(commands, target, runner, allow_host_exec=allow_host_exec)
             after_hash = tree_hash(target)
@@ -6069,6 +6334,7 @@ def verify_protected_tests_present(
 
 def calibrate(data: dict[str, Any], allow_host_exec: bool) -> dict[str, Any]:
     require_valid(data)
+    require_frozen_prepared_manifest(data)
     root = sample_state(data)
     if not (root / "prepared.json").exists():
         raise FactoryError("请先运行 prepare")
@@ -6286,6 +6552,12 @@ def archived_rejected_run_attestation(sample_id: str, run_dir: Path) -> dict[str
     if indeterminate_abandonment:
         abandonment_path = run_dir / "indeterminate-abandonment.json"
         execute_path = run_dir / "task-agent-execute.json"
+        for evidence_path, evidence_label in (
+            (abandonment_path, "历史 indeterminate abandonment"),
+            (execute_path, "历史 Task execute phase"),
+        ):
+            require_trusted_regular_file(evidence_path, evidence_label)
+            require_no_link_components(evidence_path, run_dir, evidence_label)
         abandonment = load_json(abandonment_path)
         forbidden = (
             run_dir / "task-agent-collect.json",
@@ -6325,7 +6597,7 @@ def archived_rejected_run_attestation(sample_id: str, run_dir: Path) -> dict[str
             or gate.get("technical_failure_reason_codes")
             != [abandonment.get("reason", {}).get("code")]
             or gate.get("artifact_bindings") != expected_gate_bindings
-            or any(path.exists() for path in forbidden)
+            or any(_path_lexists(path) for path in forbidden)
         ):
             raise FactoryError(f"历史不确定废弃证明不完整: {run_dir.name}")
         return {
@@ -6534,8 +6806,11 @@ def sample_trajectory_history_attestation(
     A rejected run consumes one invocation but does not consume the sample forever.
     This proof therefore scopes one-shot accounting to each immutable run while
     rejecting ungated history, parallel/future runs, and reused Codex threads.  A
-    pre-Codex technical failure may have an empty trajectory, but it still remains
-    in the execution chain and must be the run named by the next authorization.
+    pre-Codex technical failure may have an empty protected trajectory.  A run
+    sealed as indeterminate because its raw outputs could not be attested may
+    have no protected trajectory at all.  Both remain in the execution chain and
+    must be the run named by the next authorization; unattested raw files are
+    never promoted into trajectory evidence.
     """
     expected_parent = RUNS / validated_id(data["sample_id"], "sample_id")
     if (
@@ -6549,7 +6824,7 @@ def sample_trajectory_history_attestation(
         raise FactoryError("当前 run 缺少唯一且非空的 thread_id")
 
     directory_runs: dict[str, Path] = {}
-    trajectory_run_ids: set[str] = set()
+    trajectory_file_run_ids: set[str] = set()
     for child in expected_parent.iterdir():
         if not child.is_dir():
             continue
@@ -6559,11 +6834,14 @@ def sample_trajectory_history_attestation(
         require_no_link_components(child, RUNS.parent, "trajectory history entry")
         directory_runs[child.name] = child
         trajectory = child / "trajectory.jsonl"
-        if not trajectory.exists():
+        # Path.exists() follows links and reports a broken symlink as absent.
+        # Use lexists so an unattested indeterminate run cannot hide a link at
+        # the reserved trajectory path behind the missing-file exception.
+        if not os.path.lexists(trajectory):
             continue
         if not trajectory.is_file() or is_link_or_reparse(trajectory):
             raise FactoryError(f"轨迹历史包含链接或重解析点: {child.name}")
-        trajectory_run_ids.add(child.name)
+        trajectory_file_run_ids.add(child.name)
 
     connection = queue_connection()
     try:
@@ -6576,10 +6854,10 @@ def sample_trajectory_history_attestation(
     finally:
         connection.close()
     launches = {str(row["run_id"]): row for row in launch_rows}
-    execution_run_ids = set(launches) | trajectory_run_ids
+    execution_run_ids = set(launches) | trajectory_file_run_ids
     if run_dir.name not in execution_run_ids:
         raise FactoryError("当前 run 缺少已 claim 的执行或轨迹证明")
-    if trajectory_run_ids - set(launches):
+    if trajectory_file_run_ids - set(launches):
         raise FactoryError("轨迹历史含没有一次性调用账本的旁路轨迹")
     if set(launches) - set(directory_runs):
         raise FactoryError("一次性调用账本指向不存在的旁路 run")
@@ -6593,6 +6871,7 @@ def sample_trajectory_history_attestation(
         raise FactoryError("当前高质量 run 必须保留非空轨迹")
 
     seen_thread_ids = set(current_thread_ids)
+    protected_trajectory_run_ids = {run_dir.name}
     prior_evidence: list[dict[str, Any]] = []
     archived_by_run_id: dict[str, dict[str, Any]] = {}
     for previous_run_dir in execution_runs[:-1]:
@@ -6634,8 +6913,37 @@ def sample_trajectory_history_attestation(
             raise FactoryError(f"历史轨迹缺少身份绑定的一次性拒收证明: {previous_run_dir.name}")
 
         previous_trajectory = previous_run_dir / "trajectory.jsonl"
-        if not previous_trajectory.is_file() or is_link_or_reparse(previous_trajectory):
+        trajectory_exists = os.path.lexists(previous_trajectory)
+        if trajectory_exists and (
+            not previous_trajectory.is_file()
+            or is_link_or_reparse(previous_trajectory)
+        ):
+            raise FactoryError(f"历史轨迹包含链接或重解析点: {previous_run_dir.name}")
+
+        # An indeterminate abandonment is precisely the terminal state used
+        # when open raw-output identities cannot be attested.  Its immutable
+        # run/gate/launch/abandonment chain was validated above, including the
+        # absence of an output-attestation row.  Do not require, hash, parse or
+        # otherwise trust a trajectory file in this state: it may be absent or
+        # merely an uncommitted partial file.  All other rejection kinds remain
+        # subject to the protected trajectory checks below.
+        if archived_evidence["rejection_kind"] == "indeterminate_abandonment":
+            prior_evidence.append({
+                "run_id": previous_run_dir.name,
+                "gate_sha256": sha256_file(previous_run_dir / "gate.json"),
+                "launch_sha256": sha256_file(launch_path),
+                "trajectory_sha256": None,
+                "trajectory_empty": None,
+                "thread_id_sha256": None,
+                "rejection_kind": "indeterminate_abandonment",
+                "trajectory_evidence": "unattested_raw_output_excluded",
+                "rerun_evidence_sha256": manifest_fingerprint(archived_evidence),
+            })
+            continue
+
+        if not trajectory_exists:
             raise FactoryError(f"历史执行缺少受保护的 trajectory.jsonl: {previous_run_dir.name}")
+        protected_trajectory_run_ids.add(previous_run_dir.name)
         previous_records, previous_parse_errors = trace_records(
             task_agent_events_path(previous_run_dir)
         )
@@ -6683,7 +6991,7 @@ def sample_trajectory_history_attestation(
             )
             broker_pacing_ok = broker_version == 2 or (
                 isinstance(broker.get("request_interval_seconds"), int)
-                and 1 <= broker.get("request_interval_seconds") <= 3600
+                and 0 <= broker.get("request_interval_seconds") <= 3600
                 and broker.get("pacing_reservation_count") == 0
                 and broker.get("paced_wait_count") == 0
                 and broker.get("paced_wait_seconds") == 0
@@ -6756,11 +7064,12 @@ def sample_trajectory_history_attestation(
                 else None
             ),
             "rejection_kind": gate.get("rejection_kind", "semantic"),
+            "trajectory_evidence": "protected_output_attestation",
             "rerun_evidence_sha256": manifest_fingerprint(archived_evidence),
         })
 
     first_authorization = execution_runs[0] / "rejected-rerun-authorization.json"
-    if first_authorization.exists():
+    if _path_lexists(first_authorization):
         raise FactoryError("执行历史的首个 run 不应携带无法追溯的旁路授权")
     authorization: dict[str, Any] | None = None
     for index in range(1, len(execution_runs)):
@@ -6782,10 +7091,14 @@ def sample_trajectory_history_attestation(
         "hard_pass": True,
         "current_run_is_latest": True,
         "execution_run_count": len(execution_runs),
-        "trajectory_run_count": len(trajectory_run_ids),
+        "trajectory_run_count": len(protected_trajectory_run_ids),
         "nonempty_trajectory_run_count": sum(
-            1 for run_id in trajectory_run_ids
+            1 for run_id in protected_trajectory_run_ids
             if (directory_runs[run_id] / "trajectory.jsonl").stat().st_size > 0
+        ),
+        "indeterminate_unattested_run_count": sum(
+            1 for evidence in prior_evidence
+            if evidence.get("rejection_kind") == "indeterminate_abandonment"
         ),
         "prior_rejected_run_count": len(prior_evidence),
         "prior_rejected_runs": prior_evidence,
@@ -7465,9 +7778,9 @@ class RelayCredentialBroker:
         request_interval_seconds: int | None = None,
         clock: Callable[[], float] = time.time,
         sleep: Callable[[float], None] = time.sleep,
-        reserve_request: Callable[[float, float], float] = reserve_relay_upstream_request,
-        read_completion_deadline: Callable[[], float] = relay_upstream_completion_deadline,
-        extend_cooldown: Callable[[float, float], float] = extend_relay_upstream_cooldown,
+        reserve_request: Callable[[float, float], float] | None = None,
+        read_completion_deadline: Callable[[], float] | None = None,
+        extend_cooldown: Callable[[float, float], float] | None = None,
     ) -> None:
         parsed = urlsplit(upstream_base_url.rstrip("/"))
         if parsed.scheme not in ({"http", "https"} if allow_insecure_upstream else {"https"}):
@@ -7480,9 +7793,9 @@ class RelayCredentialBroker:
             request_interval_seconds = relay_request_interval_seconds()
         if (
             not isinstance(request_interval_seconds, int)
-            or not 0 <= request_interval_seconds <= 3600
+            or not 0 <= request_interval_seconds <= 120
         ):
-            raise FactoryError("Relay broker 请求间隔必须是 0 到 3600 秒的整数")
+            raise FactoryError("Relay broker 请求间隔必须是 0 到 120 秒的整数")
         self._upstream = parsed
         self._credential: str | None = credential
         self._client_credential: str | None = "broker-client-" + secrets.token_urlsafe(24)
@@ -7490,12 +7803,17 @@ class RelayCredentialBroker:
         self._request_interval_seconds = request_interval_seconds
         self._clock = clock
         self._sleep = sleep
-        self._reserve_request = reserve_request
-        self._read_completion_deadline = read_completion_deadline
-        self._extend_cooldown = extend_cooldown
         self._server: http.server.ThreadingHTTPServer | None = None
         self._thread: threading.Thread | None = None
         self._lock = threading.Lock()
+        self._pacing_lock = threading.Lock()
+        self._session_next_request_at = 0.0
+        self._session_completion_deadline = 0.0
+        self._reserve_request = reserve_request or self._reserve_session_request
+        self._read_completion_deadline = (
+            read_completion_deadline or self._read_session_completion_deadline
+        )
+        self._extend_cooldown = extend_cooldown or self._extend_session_cooldown
         self._request_condition = threading.Condition(self._lock)
         self._request_count = 0
         self._response_count = 0
@@ -7628,9 +7946,38 @@ class RelayCredentialBroker:
             self._bytes_upstream += up
             self._bytes_downstream += down
 
-    def _pace_upstream_request(self) -> None:
-        """Reserve globally and recheck response-close cooldown before forwarding."""
-        now = float(self._clock())
+    def _reserve_session_request(self, now: float, interval_seconds: float) -> float:
+        """Reserve a forwarding time in this broker only; other sessions are independent."""
+        with self._pacing_lock:
+            reserved_at = max(float(now), self._session_next_request_at)
+            self._session_next_request_at = reserved_at + float(interval_seconds)
+            return reserved_at
+
+    def _read_session_completion_deadline(self) -> float:
+        with self._pacing_lock:
+            return self._session_completion_deadline
+
+    def _extend_session_cooldown(self, finished_at: float, interval_seconds: float) -> float:
+        deadline = float(finished_at) + float(interval_seconds)
+        with self._pacing_lock:
+            self._session_completion_deadline = max(
+                self._session_completion_deadline,
+                deadline,
+            )
+            self._session_next_request_at = max(
+                self._session_next_request_at,
+                deadline,
+            )
+        return deadline
+
+    def _pace_upstream_request(
+        self,
+        *,
+        client_cancelled: Callable[[], bool] | None = None,
+    ) -> None:
+        """Apply optional pacing inside this broker without coordinating other sessions."""
+        started_at = float(self._clock())
+        now = started_at
         reserved_at = (
             float(self._reserve_request(now, float(self._request_interval_seconds)))
             if self._request_interval_seconds > 0
@@ -7638,7 +7985,19 @@ class RelayCredentialBroker:
         )
         with self._lock:
             self._pacing_reservation_count += 1
+        wait_recorded = False
         while True:
+            with self._lock:
+                closing = self._closing
+            if closing:
+                raise FactoryError("Relay broker 关闭时取消会话内等待")
+            if client_cancelled is not None:
+                try:
+                    cancelled = bool(client_cancelled())
+                except (OSError, ValueError):
+                    cancelled = True
+                if cancelled:
+                    raise FactoryError("Relay 客户端在上游转发前已断开")
             completion_deadline = (
                 float(self._read_completion_deadline())
                 if self._request_interval_seconds > 0
@@ -7650,13 +8009,24 @@ class RelayCredentialBroker:
             )
             if wait_seconds <= 0:
                 return
+            elapsed = max(0.0, float(self._clock()) - started_at)
+            remaining = 120.0 - elapsed
+            if remaining <= 0 or wait_seconds > remaining + 1e-9:
+                raise FactoryError("Relay 会话内节流等待超过 120 秒")
+            sleep_seconds = min(
+                wait_seconds,
+                remaining,
+                0.1 if client_cancelled is not None else wait_seconds,
+            )
             with self._lock:
-                self._paced_wait_count += 1
-                self._paced_wait_seconds += wait_seconds
-            self._sleep(wait_seconds)
+                if not wait_recorded:
+                    self._paced_wait_count += 1
+                    wait_recorded = True
+                self._paced_wait_seconds += sleep_seconds
+            self._sleep(sleep_seconds)
 
     def _complete_upstream_request(self) -> None:
-        """Start the next global cooldown only after the upstream socket is closed."""
+        """Start this session's optional cooldown after the upstream socket closes."""
         finished_at = float(self._clock())
         if self._request_interval_seconds > 0:
             self._extend_cooldown(
@@ -7747,7 +8117,7 @@ class RelayCredentialBroker:
                 )
                 response_started = False
                 try:
-                    broker._pace_upstream_request()
+                    broker._pace_upstream_request(client_cancelled=self._client_disconnected)
                     connection.request(self.command, upstream_path, body=body, headers=headers)
                     response = connection.getresponse()
                     self.send_response(response.status, response.reason)
@@ -9027,6 +9397,8 @@ def build_task_isolation_spec(
     }
     if go_root:
         shell_env["GOROOT"] = str(TASK_SANDBOX_GO_ROOT)
+    if data.get("go_version", {}).get("go_mod") == "none":
+        shell_env["GO111MODULE"] = "off"
     shell_policy_toml = (
         "shell_environment_policy={inherit=\"none\",ignore_default_excludes=false,"
         f"set={toml_string_map(shell_env)}"
@@ -9611,6 +9983,7 @@ def prepare_task_agent_under_sample_lock(
 ) -> dict[str, Any]:
     """脚本阶段：只准备任务 Agent 的隔离输入，不执行模型。"""
     require_valid(data)
+    require_frozen_prepared_manifest(data)
     one_shot_policy = require_one_shot_task_agent_policy()
     state = sample_state(data)
     if not (state / "prepared.json").exists():
@@ -9789,6 +10162,7 @@ def verify_prepared_task_run(
     require_latest: bool = True,
 ) -> tuple[dict[str, Any], Path]:
     """在消费唯一调用权前验证 prepare 提交标志及全部输入绑定。"""
+    require_frozen_prepared_manifest(data)
     expected_parent = RUNS / validated_id(data["sample_id"], "sample_id")
     if (
         not run_dir.is_dir()
@@ -9826,7 +10200,7 @@ def verify_prepared_task_run(
         authorization = validate_rejected_rerun_authorization(data, run_dir)
         if authorization.get("previous_run_id") != metadata.get("rerun_from_rejected_run"):
             raise FactoryError("重跑 prepared run 与授权的上一 run 不一致")
-    elif authorization_path.exists():
+    elif _path_lexists(authorization_path):
         raise FactoryError("首个 prepared run 不得携带重跑授权")
     if (
         metadata.get("input_manifest_sha256") != manifest_fingerprint(data)
@@ -9843,6 +10217,7 @@ def verify_prepared_task_run(
     prepared_record = load_json(prepared_record_path)
     if (
         manifest_fingerprint(state_manifest) != manifest_fingerprint(data)
+        or prepared_record.get("manifest_sha256") != manifest_fingerprint(data)
         or (prepared_record.get("preparation_sha256") or preparation_fingerprint(state_manifest))
         != preparation_fingerprint(data)
     ):
@@ -9932,7 +10307,7 @@ def finalize_task_agent_indeterminate_abandonment(
 ) -> dict[str, Any]:
     """Terminally abandon a claimed run whose raw outputs cannot be attested."""
     forbidden = (run_dir / "task-agent-collect.json", run_dir / "verify.json", run_dir / "candidate")
-    if any(path.exists() for path in forbidden):
+    if any(_path_lexists(path) for path in forbidden):
         raise FactoryError("indeterminate 废弃前已出现 collect/verify/candidate")
     now = utc_now()
     launch = update_task_agent_launch(
@@ -10007,7 +10382,7 @@ def finalize_task_agent_indeterminate_abandonment(
             "task_agent_launch_sha256": sha256_file(run_dir / "task-agent-launch.json"),
         },
     }
-    if abandonment.get("decision") != "abandon" or any(path.exists() for path in forbidden):
+    if abandonment.get("decision") != "abandon" or any(_path_lexists(path) for path in forbidden):
         raise FactoryError("indeterminate 废弃证明不完整")
     write_json(run_dir / "gate.json", gate)
     return gate
@@ -10708,6 +11083,7 @@ def collect_task_agent(data: dict[str, Any], run_dir: Path | None = None) -> dic
 
 def verify_run(data: dict[str, Any], allow_host_exec: bool) -> dict[str, Any]:
     require_valid(data)
+    require_frozen_prepared_manifest(data)
     run_dir = latest_run(data["sample_id"])
     run = load_json(run_dir / "run.json")
     workspace = local_run_artifact_path(run.get("candidate_workspace"), run_dir / "candidate")
@@ -11680,6 +12056,9 @@ def trajectory_audit(data: dict[str, Any], run_dir: Path | None = None) -> dict[
                 "repeated_source_edit",
                 f"同一源码文件在多个变更事件中被反复修改：{path}",
                 record=path_records[1],
+                severity=trajectory_audit_policy_descriptor().get(
+                    "repeated_source_edit_severity", "fatal"
+                ),
             )
 
     parsed_commands: list[dict[str, Any]] = []
@@ -12132,14 +12511,14 @@ def trajectory_audit(data: dict[str, Any], run_dir: Path | None = None) -> dict[
             == int(broker_proof.get("queued_request_count") > 0)
             and isinstance(broker_proof.get("queued_wait_seconds"), (int, float))
             and broker_proof.get("queued_wait_seconds") >= 0
-            and broker_proof.get("request_interval_seconds")
-            == relay_request_interval_seconds(load_defaults())
+            and isinstance(broker_proof.get("request_interval_seconds"), int)
+            and 0 <= broker_proof.get("request_interval_seconds") <= 3600
             and broker_proof.get("pacing_reservation_count")
             == broker_proof.get("request_count")
             and broker_proof.get("cooldown_completion_count")
             == broker_proof.get("request_count")
             and isinstance(broker_proof.get("paced_wait_count"), int)
-            and 0 <= broker_proof.get("paced_wait_count") <= broker_proof.get("request_count")
+            and broker_proof.get("paced_wait_count") >= 0
             and isinstance(broker_proof.get("paced_wait_seconds"), (int, float))
             and broker_proof.get("paced_wait_seconds") >= 0
             and run.get("relay_broker_attestation_sha256") == (
@@ -13033,13 +13412,13 @@ def finalize_task_agent_technical_failure(
         run_dir / "verify.json",
         run_dir / "candidate",
     )
-    if any(path.exists() for path in forbidden_before):
+    if any(_path_lexists(path) for path in forbidden_before):
         raise FactoryError("技术失败封存前已出现 collect/verify/candidate，拒绝伪造失败路径")
     trajectory_audit(data, run_dir)
     audit_submission_artifacts(data, run_dir)
     technical_failure_rejection(data, run_dir)
     gate = technical_failure_gate(data, run_dir)
-    if any(path.exists() for path in forbidden_before):
+    if any(_path_lexists(path) for path in forbidden_before):
         raise FactoryError("技术失败封存不得产生 collect/verify/candidate")
     return gate
 
@@ -13496,7 +13875,20 @@ def publication_plan_record(
 
 
 def prepare_github_publication(data: dict[str, Any], run_dir: Path | None = None) -> dict[str, Any]:
-    """生成待发布的源码树；目标仓库未配置时绝不建提交、联网或推送。"""
+    """Serialize publication validation, materialization, ledger and receipts."""
+    run_dir = run_dir or latest_run(data["sample_id"])
+    lock_path = acquire_publication_push_lock(data["sample_id"], run_dir.name)
+    try:
+        return _prepare_github_publication_locked(data, run_dir)
+    finally:
+        release_publication_push_lock(lock_path, data["sample_id"], run_dir.name)
+
+
+def _prepare_github_publication_locked(
+    data: dict[str, Any],
+    run_dir: Path | None = None,
+) -> dict[str, Any]:
+    """Generate one publication tree while the run's publication lock is held."""
     require_valid(data)
     require_automated_source_policy(data)
     if data.get("task_type") != "bugfix":
@@ -13763,8 +14155,11 @@ def publication_branch_name(data: dict[str, Any]) -> str:
     if upstream is None:
         raise FactoryError("发布分支无法绑定规范的上游 GitHub 仓库")
     library = upstream.rsplit("/", 1)[-1].casefold()
-    if match.group(2) != library:
-        raise FactoryError("发布分支中的 library 必须等于上游仓库名")
+    allowed_libraries = {library}
+    if library.startswith("go-") and len(library) > 3:
+        allowed_libraries.add(library[3:])
+    if match.group(2) not in allowed_libraries:
+        raise FactoryError("发布分支中的 library 必须等于上游仓库名或其规范 go- 前缀省略形式")
     return sample_id
 
 
@@ -13959,8 +14354,11 @@ def publication_push_receipt_valid(data: dict[str, Any], run_dir: Path) -> dict[
             receipt_path, "publication", "publication-push", status="completed"
         )
         or not prepare_receipt_path.is_file()
+        or is_link_or_reparse(prepare_receipt_path)
         or not intent_path.is_file()
+        or is_link_or_reparse(intent_path)
         or not source.is_dir()
+        or is_link_or_reparse(source)
     ):
         raise FactoryError("当前 accepted run 尚无完整 published 签收")
     receipt = load_json(receipt_path)
@@ -14083,7 +14481,9 @@ def _push_github_publication_locked(
     plan_path = publication_root / "publish-plan.json"
     intent_path = publication_root / "publication-push-intent.json"
     push_receipt_path = publication_root / "publication-push-receipt.json"
-    plan = prepare_github_publication(data, run_dir)
+    # push_github_publication already owns the same run-scoped publication lock,
+    # so call the locked implementation directly instead of trying to re-enter it.
+    plan = _prepare_github_publication_locked(data, run_dir)
     job = publication_job(data["sample_id"], run_dir.name)
     if (
         job is None
@@ -14497,6 +14897,13 @@ def _refresh_delivery_workbooks_unlocked(
         path_argument(script),
         "--root",
         path_argument(ROOT),
+        "--samples",
+        path_argument(
+            Path(
+                os.environ.get("GO_FACTORY_SAMPLE_DEFINITIONS_ROOT")
+                or (ROOT / "samples")
+            ).expanduser().resolve()
+        ),
         "--state",
         path_argument(STATE),
         "--runs",
@@ -14827,6 +15234,10 @@ def write_formal_export_receipt(
         STATE / "internal-delivery-evidence" / "confirmed" / data["sample_id"] / run_dir.name
     )
     evidence_index_path = evidence_dir / "evidence-index.json"
+    require_trusted_regular_file(evidence_index_path, "formal export evidence index")
+    require_no_link_components(
+        evidence_index_path, STATE, "formal export evidence index"
+    )
     evidence_index = load_json(evidence_index_path)
     indexed_trajectory = _indexed_evidence_file(
         evidence_dir, evidence_index, "trajectory.jsonl"
@@ -15259,19 +15670,47 @@ def require_post_delivery_cleanup_preflight(
     data: dict[str, Any],
     run_dir: Path,
 ) -> dict[str, Any]:
-    operation_path, operation = active_operation(data)
-    if require_workflow_state(operation) != "accepted":
-        raise FactoryError("cleanup 只允许在工作流终态 accepted 后执行")
-    if Path(str(operation.get("run_dir") or "")).resolve() != run_dir.resolve():
-        raise FactoryError("accepted operation 没有绑定最新 run")
-    if operation.get("manifest_sha256") != manifest_fingerprint(data):
-        raise FactoryError("accepted operation 的 manifest 绑定已漂移")
-    pipeline_result_path = operation_path.parent / "pipeline-result.json"
-    pipeline_result = load_json(pipeline_result_path)
-    if require_workflow_state(pipeline_result) != "accepted":
-        raise FactoryError("cleanup 前 pipeline-result 尚未闭合为 accepted")
+    workflow_mode = "standalone-stage-receipts"
+    workflow_binding: dict[str, Any] = {
+        "operation": None,
+        "operation_sha256": None,
+        "pipeline_result": None,
+        "pipeline_result_sha256": None,
+    }
+    active = active_operation_if_present(data)
+    if active is not None:
+        operation_path, operation = active
+        if require_workflow_state(operation) != "accepted":
+            raise FactoryError("cleanup 只允许在工作流终态 accepted 后执行")
+        if operation.get("sample_id") != data["sample_id"]:
+            raise FactoryError("accepted operation 没有绑定当前样本")
+        if Path(str(operation.get("run_dir") or "")).resolve() != run_dir.resolve():
+            raise FactoryError("accepted operation 没有绑定最新 run")
+        if operation.get("manifest_sha256") != manifest_fingerprint(data):
+            raise FactoryError("accepted operation 的 manifest 绑定已漂移")
+        pipeline_result_path = operation_path.parent / "pipeline-result.json"
+        require_trusted_regular_file(pipeline_result_path, "accepted pipeline-result")
+        require_no_link_components(
+            pipeline_result_path, operation_path.parent, "accepted pipeline-result"
+        )
+        pipeline_result = load_json(pipeline_result_path)
+        if (
+            require_workflow_state(pipeline_result) != "accepted"
+            or pipeline_result.get("sample_id") != data["sample_id"]
+        ):
+            raise FactoryError("cleanup 前 pipeline-result 尚未闭合为 accepted")
+        workflow_mode = "pipeline-operation"
+        workflow_binding = {
+            "operation": str(operation_path),
+            "operation_sha256": sha256_file(operation_path),
+            "pipeline_result": str(pipeline_result_path),
+            "pipeline_result_sha256": sha256_file(pipeline_result_path),
+        }
+
     gate_path = run_dir / "gate.json"
-    gate = load_json(gate_path)
+    gate = hard_gate(data, run_dir=run_dir)
+    require_trusted_regular_file(gate_path, "cleanup gate 证据")
+    require_no_link_components(gate_path, run_dir, "cleanup gate 证据")
     controller_gate = (
         gate.get("controller_review")
         if isinstance(gate.get("controller_review"), dict)
@@ -15287,14 +15726,55 @@ def require_post_delivery_cleanup_preflight(
         raise FactoryError("cleanup 前远端 publication 未完成逐字节复验")
     formal = formal_export_receipt_valid(data, run_dir)
     export_path = run_dir / "export.json"
+    require_trusted_regular_file(export_path, "cleanup export 证据")
+    require_no_link_components(export_path, run_dir, "cleanup export 证据")
     export_record = load_json(export_path)
-    if require_workflow_state(export_record) != "accepted":
+    if (
+        require_workflow_state(export_record) != "accepted"
+        or export_record.get("sample_id") != data["sample_id"]
+        or export_record.get("delivery_status") != "accepted"
+    ):
         raise FactoryError("cleanup 前 export.json 不是 accepted")
+
+    slot_id = controller_slot_identity()
+    lifecycle_path = slot_lifecycle_path(slot_id)
+    if not lifecycle_path.is_file() or is_link_or_reparse(lifecycle_path):
+        raise FactoryError("cleanup 前缺少当前 slot 的交付后清理登记")
+    lifecycle = load_json(lifecycle_path)
+    formal_receipt_path = run_dir / "formal-export-receipt.json"
+    manifest_path = sample_state(data) / "manifest.json"
+    if (
+        not manifest_path.is_file()
+        or is_link_or_reparse(manifest_path)
+        or preparation_fingerprint(load_json(manifest_path))
+        != preparation_fingerprint(data)
+    ):
+        raise FactoryError("cleanup 前受控 manifest 缺失或与当前样本不一致")
+    recorded_manifest_path = Path(str(lifecycle.get("manifest") or "")).resolve(
+        strict=False
+    )
+    recorded_formal_path = Path(
+        str(lifecycle.get("formal_export_receipt") or "")
+    ).resolve(strict=False)
+    if (
+        lifecycle.get("schema_version") != 1
+        or lifecycle.get("slot_id") != slot_id
+        or lifecycle.get("status") != "cleanup_required"
+        or lifecycle.get("sample_id") != data["sample_id"]
+        or lifecycle.get("run_id") != run_dir.name
+        or recorded_manifest_path != manifest_path.resolve(strict=False)
+        or lifecycle.get("manifest_sha256") != manifest_fingerprint(data)
+        or recorded_formal_path != formal_receipt_path.resolve(strict=False)
+        or lifecycle.get("formal_export_receipt_sha256")
+        != sha256_file(formal_receipt_path)
+        or lifecycle.get("formal_export_receipt_sha256")
+        != formal.get("receipt_sha256")
+    ):
+        raise FactoryError("cleanup 前当前 slot 的样本、run 或正式交付绑定已漂移")
+
     return {
-        "operation": str(operation_path),
-        "operation_sha256": sha256_file(operation_path),
-        "pipeline_result": str(pipeline_result_path),
-        "pipeline_result_sha256": sha256_file(pipeline_result_path),
+        "workflow_mode": workflow_mode,
+        **workflow_binding,
         "gate": str(gate_path),
         "gate_sha256": sha256_file(gate_path),
         "publication_push_receipt": str(
@@ -15310,6 +15790,8 @@ def require_post_delivery_cleanup_preflight(
         "formal_export": formal,
         "export": str(export_path),
         "export_sha256": sha256_file(export_path),
+        "slot_cleanup_requirement": str(lifecycle_path),
+        "slot_cleanup_requirement_sha256": sha256_file(lifecycle_path),
     }
 
 
@@ -15328,6 +15810,7 @@ def cleanup_tree_snapshot(path: Path, parent: Path, label: str) -> dict[str, Any
             "exists": False,
             "file_count": 0,
             "directory_count": 0,
+            "symlink_count": 0,
             "bytes": 0,
             "tree_sha256": None,
         }
@@ -15342,6 +15825,7 @@ def cleanup_tree_snapshot(path: Path, parent: Path, label: str) -> dict[str, Any
     digest = hashlib.sha256()
     file_count = 0
     directory_count = 0
+    symlink_count = 0
     byte_count = 0
     stack: list[tuple[Path, str]] = [(path, "")]
     while stack:
@@ -15354,8 +15838,23 @@ def cleanup_tree_snapshot(path: Path, parent: Path, label: str) -> dict[str, Any
         for entry in entries:
             child = Path(entry.path)
             relative = f"{relative_parent}/{entry.name}".lstrip("/").replace("\\", "/")
-            if entry.is_symlink() or is_link_or_reparse(child):
-                raise FactoryError(f"{label} cleanup target 内含链接或 reparse point: {relative}")
+            if entry.is_symlink():
+                try:
+                    target = os.readlink(child)
+                    info = entry.stat(follow_symlinks=False)
+                except OSError as exc:
+                    raise FactoryError(
+                        f"{label} cleanup target 链接无法 lstat/readlink: {relative}"
+                    ) from exc
+                symlink_count += 1
+                digest.update(
+                    f"L\0{relative}\0{info.st_size}\0{target}\0".encode("utf-8")
+                )
+                continue
+            if is_link_or_reparse(child):
+                raise FactoryError(
+                    f"{label} cleanup target 内含非符号链接 reparse point: {relative}"
+                )
             try:
                 info = entry.stat(follow_symlinks=False)
             except OSError as exc:
@@ -15378,6 +15877,7 @@ def cleanup_tree_snapshot(path: Path, parent: Path, label: str) -> dict[str, Any
         "exists": True,
         "file_count": file_count,
         "directory_count": directory_count,
+        "symlink_count": symlink_count,
         "bytes": byte_count,
         "tree_sha256": digest.hexdigest(),
     }
@@ -15393,27 +15893,72 @@ def _manifest_source_repo_path(data: dict[str, Any]) -> Path:
 
 
 def _manifest_paths_referencing_repository(repository: Path, sample_id: str) -> list[str]:
+    repository = repository.expanduser().resolve(strict=False)
     references: list[str] = []
-    roots = [ROOT / "samples", STATE / "samples"]
+    # Prepared state is always authoritative for samples that have entered the
+    # pipeline.  Definitions come from exactly one location: the explicitly
+    # configured deployment root, or the checkout-local fallback in developer
+    # mode.  Scanning both lets ignored/stale checkout material poison a
+    # deployed runtime and does not match the exporter's single-root contract.
+    roots: list[tuple[Path, bool]] = [(STATE / "samples", False)]
+    configured_root = os.environ.get("GO_FACTORY_SAMPLE_DEFINITIONS_ROOT")
+    if configured_root is not None:
+        if not configured_root.strip():
+            raise FactoryError("GO_FACTORY_SAMPLE_DEFINITIONS_ROOT 不能为空")
+        external = Path(configured_root).expanduser()
+        if not external.is_absolute():
+            raise FactoryError("GO_FACTORY_SAMPLE_DEFINITIONS_ROOT 必须是绝对路径")
+        roots.append((external, True))
+    else:
+        roots.append((ROOT / "samples", False))
     seen: set[Path] = set()
-    for root in roots:
-        if not root.is_dir() or is_link_or_reparse(root):
+    for root, required in roots:
+        root = root.expanduser().absolute()
+        if not _path_lexists(root):
+            if required:
+                raise FactoryError(f"样本定义根目录不存在: {root}")
             continue
-        for manifest_path in root.rglob("manifest.json"):
-            resolved_manifest = manifest_path.resolve()
-            if resolved_manifest in seen or is_link_or_reparse(manifest_path):
+        if not root.is_dir() or is_link_or_reparse(root):
+            raise FactoryError(f"样本定义根目录不存在、不是目录或是链接/reparse point: {root}")
+        require_no_link_components(root, Path(root.anchor), "样本定义根目录")
+        resolved_root = root.resolve(strict=True)
+        if resolved_root in seen:
+            continue
+        seen.add(resolved_root)
+        try:
+            entries = sorted(root.iterdir(), key=lambda item: item.name)
+        except OSError as exc:
+            raise FactoryError(f"样本定义根目录无法遍历: {root}") from exc
+        for sample_directory in entries:
+            if (
+                not _path_lexists(sample_directory)
+                or not sample_directory.is_dir()
+                or is_link_or_reparse(sample_directory)
+            ):
+                raise FactoryError(
+                    f"样本定义根目录含非普通样本目录: {sample_directory}"
+                )
+            if sample_directory.name == sample_id:
                 continue
+            manifest_path = sample_directory / "manifest.json"
+            if (
+                not _path_lexists(manifest_path)
+                or not manifest_path.is_file()
+                or is_link_or_reparse(manifest_path)
+            ):
+                raise FactoryError(f"样本定义缺少可信普通 manifest: {manifest_path}")
+            require_no_link_components(manifest_path, root, "样本 manifest")
+            resolved_manifest = manifest_path.resolve(strict=True)
+            if resolved_manifest in seen:
+                raise FactoryError(f"样本 manifest 身份重复: {manifest_path}")
             seen.add(resolved_manifest)
-            try:
-                candidate = load_json(manifest_path)
-            except FactoryError:
-                continue
+            candidate = load_json(manifest_path)
             if candidate.get("sample_id") == sample_id:
                 continue
             source = candidate.get("source") if isinstance(candidate.get("source"), dict) else {}
             raw = source.get("repo")
             if not isinstance(raw, str) or not raw.strip():
-                continue
+                raise FactoryError(f"样本 manifest 缺少 source.repo: {manifest_path}")
             path = Path(raw).expanduser()
             path = (path if path.is_absolute() else ROOT / path).resolve(strict=False)
             if cross_host_path_identity(path) == cross_host_path_identity(repository):
@@ -15436,6 +15981,10 @@ def source_working_repository_cleanup_target(
     state = sample_state(data)
     protected_evidence_path = state / "protected" / "source-import.json"
     prepared_path = state / "prepared.json"
+    require_trusted_regular_file(protected_evidence_path, "冻结 source-import 证据")
+    require_trusted_regular_file(prepared_path, "冻结 prepared 证据")
+    require_no_link_components(protected_evidence_path, state, "冻结 source-import 证据")
+    require_no_link_components(prepared_path, state, "冻结 prepared 证据")
     protected_evidence = load_json(protected_evidence_path)
     prepared = load_json(prepared_path)
     source = data["source"]
@@ -15601,10 +16150,14 @@ def cleanup_receipt_path(data: dict[str, Any], run_dir: Path) -> Path:
 
 
 def _cleanup_preserved_evidence(data: dict[str, Any], run_dir: Path) -> list[dict[str, Any]]:
-    operation_path, _operation = active_operation(data)
+    active = active_operation_if_present(data)
+    workflow_candidates = (
+        [active[0], active[0].parent / "pipeline-result.json"]
+        if active is not None
+        else []
+    )
     candidates = [
-        operation_path,
-        operation_path.parent / "pipeline-result.json",
+        *workflow_candidates,
         run_dir / "trajectory.jsonl",
         run_dir / TASK_STDOUT_EVENTS_NAME,
         run_dir / TASK_SESSION_BINDING_NAME,
@@ -15628,6 +16181,32 @@ def _cleanup_preserved_evidence(data: dict[str, Any], run_dir: Path) -> list[dic
         STATE / "internal-delivery-evidence" / "confirmed" / data["sample_id"]
         / run_dir.name / "evidence-index.json",
     ]
+    prepared_path = sample_state(data) / "prepared.json"
+    if _path_lexists(prepared_path):
+        require_trusted_regular_file(prepared_path, "cleanup prepared 证据")
+        prepared = load_json(prepared_path)
+        migration_value = prepared.get("manifest_migration")
+        migration_sha = prepared.get("manifest_migration_sha256")
+        if (migration_value is None) != (migration_sha is None):
+            raise FactoryError("prepared manifest migration 路径与 SHA 必须同时存在")
+        if migration_value is not None:
+            if (
+                migration_value != "protected/manifest-migration.json"
+                or not isinstance(migration_sha, str)
+                or re.fullmatch(r"[0-9a-f]{64}", migration_sha) is None
+            ):
+                raise FactoryError("prepared manifest migration 绑定格式无效")
+            migration_path = sample_state(data) / migration_value
+            require_trusted_regular_file(migration_path, "manifest migration receipt")
+            require_no_link_components(
+                migration_path, sample_state(data), "manifest migration receipt"
+            )
+            if (
+                migration_path.parent != sample_state(data) / "protected"
+                or sha256_file(migration_path) != migration_sha
+            ):
+                raise FactoryError("manifest migration receipt 路径或 SHA 已漂移")
+            candidates.append(migration_path)
     records: list[dict[str, Any]] = []
     for path in candidates:
         if path.is_file() and not is_link_or_reparse(path):
@@ -15647,6 +16226,8 @@ def _cleanup_preserved_evidence(data: dict[str, Any], run_dir: Path) -> list[dic
         "gate.json",
         "export.json",
         "formal-export-receipt.json",
+        "publication-receipt.json",
+        "publication-push-intent.json",
         "publication-push-receipt.json",
         "evidence-index.json",
     }
@@ -15673,11 +16254,184 @@ def _validate_preserved_evidence(records: Any) -> None:
             raise FactoryError(f"cleanup 后必须保留的紧凑证据已漂移: {path}")
 
 
+def _validate_cleanup_snapshot(snapshot: Any, label: str) -> None:
+    keys = {
+        "exists", "file_count", "directory_count", "symlink_count", "bytes",
+        "tree_sha256",
+    }
+    if not isinstance(snapshot, dict) or set(snapshot) != keys:
+        raise FactoryError(f"{label} cleanup snapshot 字段集合无效")
+    if snapshot.get("exists") is False:
+        expected_missing = {
+            "exists": False,
+            "file_count": 0,
+            "directory_count": 0,
+            "symlink_count": 0,
+            "bytes": 0,
+            "tree_sha256": None,
+        }
+        if snapshot != expected_missing:
+            raise FactoryError(f"{label} cleanup 缺失快照语义无效")
+        return
+    if snapshot.get("exists") is not True:
+        raise FactoryError(f"{label} cleanup snapshot 的 exists 无效")
+    for field in ("file_count", "directory_count", "symlink_count", "bytes"):
+        value = snapshot.get(field)
+        if type(value) is not int or value < 0:
+            raise FactoryError(f"{label} cleanup snapshot 的 {field} 无效")
+    if re.fullmatch(r"[0-9a-f]{64}", str(snapshot.get("tree_sha256") or "")) is None:
+        raise FactoryError(f"{label} cleanup snapshot 缺少真实 tree SHA-256")
+
+
+def _validate_completed_cleanup_preflight(
+    data: dict[str, Any],
+    run_dir: Path,
+    receipt_path: Path,
+    preflight: Any,
+) -> None:
+    expected_keys = {
+        "workflow_mode", "operation", "operation_sha256", "pipeline_result",
+        "pipeline_result_sha256", "gate", "gate_sha256",
+        "publication_push_receipt", "publication_push_receipt_sha256",
+        "publication_commit_sha", "publication_tree_sha", "formal_export",
+        "export", "export_sha256", "slot_cleanup_requirement",
+        "slot_cleanup_requirement_sha256",
+    }
+    if not isinstance(preflight, dict) or set(preflight) != expected_keys:
+        raise FactoryError("completed cleanup receipt 的 preflight 字段集合无效")
+
+    gate_path = run_dir / "gate.json"
+    export_path = run_dir / "export.json"
+    publication_path = (
+        STATE / "publications" / data["sample_id"] / run_dir.name
+        / "publication-push-receipt.json"
+    )
+    for path, parent, label, recorded_path, recorded_sha in (
+        (
+            gate_path, run_dir, "cleanup gate", preflight.get("gate"),
+            preflight.get("gate_sha256"),
+        ),
+        (
+            export_path, run_dir, "cleanup export", preflight.get("export"),
+            preflight.get("export_sha256"),
+        ),
+        (
+            publication_path,
+            STATE,
+            "cleanup publication push receipt",
+            preflight.get("publication_push_receipt"),
+            preflight.get("publication_push_receipt_sha256"),
+        ),
+    ):
+        require_trusted_regular_file(path, label)
+        require_no_link_components(path, parent, label)
+        if (
+            recorded_path != str(path)
+            or recorded_sha != sha256_file(path)
+        ):
+            raise FactoryError(f"completed cleanup preflight 的 {label} 绑定已漂移")
+    publication = load_json(publication_path)
+    if (
+        preflight.get("publication_commit_sha") != publication.get("commit_sha")
+        or preflight.get("publication_tree_sha") != publication.get("tree_sha")
+    ):
+        raise FactoryError("completed cleanup preflight 的 publication 身份已漂移")
+
+    formal = formal_export_receipt_valid(data, run_dir)
+    recorded_formal = preflight.get("formal_export")
+    immutable_formal_fields = (
+        "receipt", "receipt_sha256", "output_dir", "trajectory", "trajectory_sha256",
+        "evidence_index", "evidence_index_sha256",
+    )
+    if (
+        not isinstance(recorded_formal, dict)
+        or any(recorded_formal.get(key) != formal.get(key) for key in immutable_formal_fields)
+        or recorded_formal.get("workbook") != formal.get("workbook")
+        or re.fullmatch(
+            r"[0-9a-f]{64}", str(recorded_formal.get("workbook_sha256") or "")
+        ) is None
+    ):
+        raise FactoryError("completed cleanup preflight 的 formal export 绑定已漂移")
+
+    active = active_operation_if_present(data)
+    mode = preflight.get("workflow_mode")
+    if mode == "standalone-stage-receipts":
+        if active is not None or any(
+            preflight.get(key) is not None
+            for key in (
+                "operation", "operation_sha256", "pipeline_result",
+                "pipeline_result_sha256",
+            )
+        ):
+            raise FactoryError("standalone cleanup preflight 伪造了 operation 绑定")
+    elif mode == "pipeline-operation":
+        if active is None:
+            raise FactoryError("pipeline cleanup preflight 缺少 active operation")
+        operation_path, _operation = active
+        pipeline_path = operation_path.parent / "pipeline-result.json"
+        require_trusted_regular_file(pipeline_path, "cleanup pipeline-result")
+        require_no_link_components(
+            pipeline_path, operation_path.parent, "cleanup pipeline-result"
+        )
+        if (
+            preflight.get("operation") != str(operation_path)
+            or preflight.get("operation_sha256") != sha256_file(operation_path)
+            or preflight.get("pipeline_result") != str(pipeline_path)
+            or preflight.get("pipeline_result_sha256") != sha256_file(pipeline_path)
+        ):
+            raise FactoryError("pipeline cleanup preflight 的 operation 证据已漂移")
+    else:
+        raise FactoryError("completed cleanup preflight 的 workflow_mode 无效")
+
+    lifecycle_path = slot_lifecycle_path(controller_slot_identity())
+    require_trusted_regular_file(lifecycle_path, "slot lifecycle")
+    require_no_link_components(lifecycle_path, STATE, "slot lifecycle")
+    lifecycle = load_json(lifecycle_path)
+    manifest_path = sample_state(data) / "manifest.json"
+    formal_receipt_path = run_dir / "formal-export-receipt.json"
+    require_trusted_regular_file(manifest_path, "cleanup manifest")
+    require_trusted_regular_file(formal_receipt_path, "formal export receipt")
+    if (
+        preflight.get("slot_cleanup_requirement") != str(lifecycle_path)
+        or lifecycle.get("schema_version") != 1
+        or lifecycle.get("slot_id") != controller_slot_identity()
+        or lifecycle.get("sample_id") != data["sample_id"]
+        or lifecycle.get("run_id") != run_dir.name
+        or Path(str(lifecycle.get("manifest") or "")).resolve(strict=False)
+        != manifest_path.resolve(strict=False)
+        or lifecycle.get("manifest_sha256") != manifest_fingerprint(data)
+        or Path(str(lifecycle.get("formal_export_receipt") or "")).resolve(strict=False)
+        != formal_receipt_path.resolve(strict=False)
+        or lifecycle.get("formal_export_receipt_sha256") != sha256_file(formal_receipt_path)
+    ):
+        raise FactoryError("completed cleanup receipt 的 slot lifecycle 身份已漂移")
+    status = lifecycle.get("status")
+    requirement_sha = preflight.get("slot_cleanup_requirement_sha256")
+    if status == "cleanup_required":
+        if requirement_sha != sha256_file(lifecycle_path):
+            raise FactoryError("cleanup_required lifecycle 与 preflight 不一致")
+    elif status == "clean":
+        if (
+            lifecycle.get("cleanup_requirement_sha256") != requirement_sha
+            or Path(str(lifecycle.get("cleanup_receipt") or "")).resolve(strict=False)
+            != receipt_path.resolve(strict=False)
+            or lifecycle.get("cleanup_receipt_sha256") != sha256_file(receipt_path)
+        ):
+            raise FactoryError("clean lifecycle 没有逐字节绑定 completed cleanup receipt")
+    else:
+        raise FactoryError("completed cleanup receipt 的 slot lifecycle 状态无效")
+
+
 def validate_completed_cleanup_receipt(
     data: dict[str, Any],
     run_dir: Path,
     receipt: dict[str, Any],
 ) -> dict[str, Any]:
+    receipt_path = cleanup_receipt_path(data, run_dir)
+    require_trusted_regular_file(receipt_path, "completed cleanup receipt")
+    require_no_link_components(receipt_path, STATE, "completed cleanup receipt")
+    if load_json(receipt_path) != receipt:
+        raise FactoryError("completed cleanup receipt 参数与受控文件字节不一致")
     if (
         receipt.get("schema_version") != 1
         or receipt.get("flow") != "maintenance"
@@ -15689,17 +16443,54 @@ def validate_completed_cleanup_receipt(
         or receipt.get("manifest_sha256") != manifest_fingerprint(data)
     ):
         raise FactoryError("cleanup receipt 身份、状态或 manifest 绑定无效")
-    formal_export_receipt_valid(data, run_dir)
     _validate_preserved_evidence(receipt.get("preserved_evidence"))
+    _validate_completed_cleanup_preflight(
+        data, run_dir, receipt_path, receipt.get("preflight")
+    )
+    expected_specs, expected_source_binding = _cleanup_target_specs(
+        data, run_dir, require_source_repository=False
+    )
     targets = receipt.get("targets")
-    if not isinstance(targets, list) or not targets:
+    if not isinstance(targets, list) or len(targets) != len(expected_specs):
         raise FactoryError("cleanup receipt 缺少 targets")
-    for item in targets:
-        if not isinstance(item, dict):
+    for item, expected in zip(targets, expected_specs, strict=True):
+        if not isinstance(item, dict) or set(item) != {
+            "path", "parent", "categories", "before", "after"
+        }:
             raise FactoryError("cleanup receipt target 不是对象")
-        path = Path(str(item.get("path") or ""))
+        identity = {
+            "path": item.get("path"),
+            "parent": item.get("parent"),
+            "categories": item.get("categories"),
+        }
+        if identity != expected:
+            raise FactoryError("cleanup receipt target 集合或受控父目录发生漂移")
+        _validate_cleanup_snapshot(item.get("before"), str(item.get("path")))
+        if (
+            "task-imported-repository" in item["categories"]
+            and item["before"].get("exists") is not True
+        ):
+            raise FactoryError("cleanup receipt 声称源仓库在清理前不存在")
+        path = Path(item["path"])
         if _path_lexists(path) or item.get("after") != {"exists": False}:
             raise FactoryError(f"cleanup receipt 声称删除但路径仍存在: {path}")
+    if receipt.get("source_binding") != expected_source_binding:
+        raise FactoryError("cleanup receipt 的 source_binding 已漂移")
+    if (
+        receipt.get("shared_docker_image_removed") is not False
+        or type(receipt.get("bytes_reclaimed")) is not int
+        or receipt.get("bytes_reclaimed")
+        != sum(item["before"]["bytes"] for item in targets)
+        or type(receipt.get("files_removed")) is not int
+        or receipt.get("files_removed")
+        != sum(item["before"]["file_count"] for item in targets)
+        or not isinstance(receipt.get("started_at"), str)
+        or not receipt.get("started_at")
+        or not isinstance(receipt.get("finished_at"), str)
+        or not receipt.get("finished_at")
+        or receipt.get("updated_at") != receipt.get("finished_at")
+    ):
+        raise FactoryError("cleanup receipt 的删除统计或完成时间语义无效")
     return receipt
 
 
@@ -17340,13 +18131,53 @@ def pipeline_status(data: dict[str, Any]) -> dict[str, Any]:
 
 
 def active_operation(data: dict[str, Any]) -> tuple[Path, dict[str, Any]]:
-    active_path = operation_parent(data) / "active.json"
-    if not active_path.exists():
+    active = active_operation_if_present(data)
+    if active is None:
         raise FactoryError(f"找不到 {data['sample_id']} 的 active operation")
+    return active
+
+
+def active_operation_if_present(
+    data: dict[str, Any],
+) -> tuple[Path, dict[str, Any]] | None:
+    """Return the active pipeline operation, while treating only true absence as standalone."""
+    parent = operation_parent(data).absolute()
+    active_path = parent / "active.json"
+    if not os.path.lexists(str(active_path)):
+        if os.path.lexists(str(parent)):
+            if not parent.is_dir() or is_link_or_reparse(parent):
+                raise FactoryError("operation 受控目录不是可信普通目录")
+            require_no_link_components(parent, STATE, "operation 受控目录")
+            try:
+                records = list(parent.iterdir())
+            except OSError as exc:
+                raise FactoryError("operation 受控目录无法遍历") from exc
+            if records:
+                raise FactoryError("active operation 指针缺失但受控 operation 记录仍存在")
+        return None
+    require_trusted_regular_file(active_path, "active operation 指针")
+    require_no_link_components(active_path, STATE, "active operation 指针")
     pointer = load_json(active_path)
-    operation_path = STATE / str(pointer.get("operation"))
-    if not operation_path.exists():
-        raise FactoryError(f"operation 文件不存在: {operation_path}")
+    relative = pointer.get("operation")
+    if (
+        pointer.get("sample_id") != data.get("sample_id")
+        or not isinstance(relative, str)
+        or not relative
+    ):
+        raise FactoryError("active operation 指针没有绑定当前样本")
+    relative_path = Path(relative)
+    if relative_path.is_absolute() or ".." in relative_path.parts:
+        raise FactoryError("active operation 路径越出当前样本的受控目录")
+    operation_path = (STATE / relative_path).absolute()
+    expected_parent = operation_parent(data).absolute()
+    if (
+        operation_path.parent.parent != expected_parent
+        or operation_path.name != "operation.json"
+    ):
+        raise FactoryError("active operation 路径越出当前样本的受控目录")
+    require_trusted_regular_file(operation_path, "active operation 记录")
+    require_no_link_components(operation_path, STATE, "active operation 记录")
+    operation_path = operation_path.resolve(strict=True)
     return operation_path, load_json(operation_path)
 
 
@@ -17433,6 +18264,8 @@ def full_pipeline(
     resume: bool = False,
 ) -> dict[str, Any]:
     ensure_slot_clean_before_next_sample(str(data.get("sample_id") or ""))
+    require_valid(data)
+    require_frozen_prepared_manifest(data)
     operation_path, operation = operation_paths(data, resume=resume)
     existing_workflow_state = operation.get("workflow_state")
     if resume and existing_workflow_state in WORKFLOW_TERMINAL_STATES:

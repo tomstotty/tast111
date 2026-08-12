@@ -682,6 +682,52 @@ class RejectedRunRerunPolicyTests(unittest.TestCase):
         evidence = factory.rejected_run_rerun_evidence(self.data, run_dir)
         self.assertEqual("indeterminate_abandonment", evidence["previous_rejection_kind"])
 
+    def test_phase_artifact_and_rerun_authorization_reject_link_identity(self) -> None:
+        run_dir = factory.RUNS / self.data["sample_id"] / "20260812T000000-link"
+        run_dir.mkdir(parents=True)
+        phase = run_dir / "task-agent-prepare.json"
+        self.phase(run_dir, phase.name, "task-agent-prepare")
+        authorization = run_dir / "rejected-rerun-authorization.json"
+        factory.write_json(authorization, {"previous_run_id": "prior"})
+        real_check = factory.is_link_or_reparse
+
+        def phase_link(path: Path) -> bool:
+            return Path(path) == phase or real_check(Path(path))
+
+        with mock.patch.object(factory, "is_link_or_reparse", side_effect=phase_link):
+            self.assertFalse(
+                factory.phase_artifact_valid(
+                    phase, "pipeline", "task-agent-prepare", status="completed"
+                )
+            )
+
+        def authorization_link(path: Path) -> bool:
+            return Path(path) == authorization or real_check(Path(path))
+
+        with mock.patch.object(
+            factory, "is_link_or_reparse", side_effect=authorization_link
+        ):
+            with self.assertRaisesRegex(factory.FactoryError, "可信普通文件"):
+                factory.validate_rejected_rerun_authorization(self.data, run_dir)
+
+    def test_indeterminate_finalizer_treats_broken_forbidden_entry_as_present(self) -> None:
+        run_dir = factory.RUNS / self.data["sample_id"] / "20260812T000000-broken"
+        run_dir.mkdir(parents=True)
+        candidate = run_dir / "candidate"
+        real_lexists = factory._path_lexists
+
+        def broken_candidate(path: Path) -> bool:
+            return Path(path) == candidate or real_lexists(Path(path))
+
+        with mock.patch.object(factory, "_path_lexists", side_effect=broken_candidate):
+            with self.assertRaisesRegex(factory.FactoryError, "collect/verify/candidate"):
+                factory.finalize_task_agent_indeterminate_abandonment(
+                    self.data,
+                    run_dir,
+                    {},
+                    {"code": "transport_unknown", "detail": "output identity unknown"},
+                )
+
 
 if __name__ == "__main__":
     unittest.main()

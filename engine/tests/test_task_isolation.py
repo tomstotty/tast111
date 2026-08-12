@@ -277,6 +277,49 @@ class TaskIsolationTests(unittest.TestCase):
         )
         self.assertNotIn("-P", config_args)
 
+    def test_build_spec_sets_legacy_module_mode_for_source_without_go_mod(self):
+        data = task_data()
+        data["go_version"]["go_mod"] = "none"
+        toolchain = {
+            "go_root": str(self.go_root),
+            "cache_root": str(self.run_dir / "tool-cache"),
+        }
+
+        def which(name: str) -> str | None:
+            if name == str(self.codex):
+                return str(self.codex)
+            if name == "bwrap":
+                return str(self.bwrap)
+            return None
+
+        def process(command, **_kwargs):
+            executable = Path(command[0])
+            stdout = "codex-cli 0.147.0\n" if executable == self.codex else "bubblewrap 0.11.1\n"
+            return {"returncode": 0, "stdout": stdout, "stderr": "", "timed_out": False}
+
+        control = self.run_dir / "control"
+        control.mkdir(parents=True, exist_ok=True)
+        catalog = control / "model-catalog.json"
+        catalog.write_text('{"models":[]}', encoding="utf-8")
+        material = {
+            "catalog_path": str(catalog),
+            "catalog_sandbox_path": str(factory.TASK_SANDBOX_MODEL_CATALOG),
+            "provenance_path": str(control / "provenance.json"),
+            "provenance": {"catalog_file_sha256": factory.sha256_file(catalog)},
+        }
+        with (
+            mock.patch.object(factory, "load_defaults", return_value=self.defaults()),
+            mock.patch.object(factory, "running_in_wsl2", return_value=True),
+            mock.patch.object(factory.shutil, "which", side_effect=which),
+            mock.patch.object(factory, "run_process", side_effect=process),
+            mock.patch.object(factory, "materialize_client_model_catalog", return_value=material),
+        ):
+            isolation = factory.build_task_isolation_spec(
+                data, self.workspace, self.run_dir, toolchain
+            )
+        rendered = "\n".join(isolation["config_args"])
+        self.assertIn('"GO111MODULE"="off"', rendered)
+
     def test_every_exact_d_test_is_visible_but_read_only(self):
         _data, isolation = self.build_spec()
         d_tests = {

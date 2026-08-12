@@ -94,7 +94,10 @@ class ExportPromotionTests(unittest.TestCase):
             factory, "run_process", side_effect=invoke
         ), mock.patch.dict(
             os.environ,
-            {"GO_FACTORY_DELIVERY_TEMPLATE": str(self.template)},
+            {
+                "GO_FACTORY_DELIVERY_TEMPLATE": str(self.template),
+                "GO_FACTORY_SAMPLE_DEFINITIONS_ROOT": str(self.root / "task-definitions"),
+            },
             clear=False,
         ):
             os.environ.pop("WSL_DISTRO_NAME", None)
@@ -105,6 +108,11 @@ class ExportPromotionTests(unittest.TestCase):
 
         self.assertNotIn("--promote", calls[0])
         self.assertIn("--promote", calls[1])
+        samples_index = calls[1].index("--samples")
+        self.assertEqual(
+            str((self.root / "task-definitions").resolve()),
+            calls[1][samples_index + 1],
+        )
         index = calls[1].index("--promote-output-dir")
         self.assertEqual(str(self.promote), calls[1][index + 1])
         self.assertEqual(
@@ -126,6 +134,7 @@ class ExportPromotionTests(unittest.TestCase):
             os.environ, {}, clear=False
         ):
             os.environ.pop("GO_FACTORY_DELIVERY_TEMPLATE", None)
+            os.environ.pop("GO_FACTORY_SAMPLE_DEFINITIONS_ROOT", None)
             os.environ.pop("WSL_DISTRO_NAME", None)
             factory.refresh_delivery_workbooks()
             self.assertEqual(

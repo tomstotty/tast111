@@ -16,8 +16,8 @@
     "controller_slots": 5,
     "task_agent_slots": 5,
     "docker_slots": 5,
-    "task_agent_launch_cooldown_seconds": 20,
-    "relay_request_interval_seconds": 120,
+    "task_agent_launch_cooldown_seconds": 0,
+    "relay_request_interval_seconds": 0,
     "job_lease_seconds": 180,
     "job_heartbeat_seconds": 30
   },

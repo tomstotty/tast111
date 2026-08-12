@@ -56,6 +56,10 @@ git clone git@github.com:Hulalalalalalalalalalala/go_harness.git /tmp/go_harness
 指定；`--slots` 默认 5。安装会先验证工具和路径、固定可执行文件 SHA、初始化共享中心
 状态与五个独立工作根，再生成 `/srv/go-harness-runtime/bin/run-slot-01` 至 `05`。
 
+待生产题目的 `manifest.json` 与 `setup.sh` 按样本目录放入
+`/srv/go-harness-runtime/state/samples/<sample_id>/`。该目录由安装器固定给所有槽位，
+Excel 导出会从这里复验 setup 与上游仓库、问题提交的绑定，不依赖 Harness 源码目录。
+
 安装过程不启动任务、不调用模型。`SUPER_RELAY_KEY` 不写盘，只在真正启动 slot 时由外部
 秘密管理服务注入：
 
