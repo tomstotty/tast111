@@ -1,0 +1,4 @@
+interface:
+  display_name: "Go 仓库任务出题"
+  short_description: "调研真实 Go 修复提交并生成不泄露答案与内部流程的自然中文任务"
+  default_prompt: "请使用 $go-repository-task-author，调研这个 Go 仓库的真实修复提交并准备任务。"

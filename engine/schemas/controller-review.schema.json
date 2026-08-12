@@ -1,0 +1,165 @@
+{
+  "$schema": "https://json-schema.org/draft/2020-12/schema",
+  "title": "主控制器轨迹语义审查",
+  "type": "object",
+  "additionalProperties": false,
+  "required": [
+    "schema_version",
+    "sample_id",
+    "run_id",
+    "reviewer_role",
+    "reviewed_at",
+    "artifact_bindings",
+    "dimensions",
+    "anomaly_dispositions",
+    "final_segment_reviews",
+    "uncertainties",
+    "recommendation"
+  ],
+  "properties": {
+    "schema_version": {"const": 1},
+    "sample_id": {"type": "string", "minLength": 1},
+    "run_id": {"type": "string", "minLength": 1},
+    "reviewer_role": {"const": "primary_controller"},
+    "reviewed_at": {"type": "string", "minLength": 1},
+    "artifact_bindings": {
+      "type": "object",
+      "additionalProperties": false,
+      "required": [
+        "trajectory_sha256",
+        "codex_events_sha256",
+        "session_rollout_binding_sha256",
+        "agent_patch_sha256",
+        "verify_sha256",
+        "final_sha256",
+        "prompt_sha256",
+        "command_sha256",
+        "run_sha256",
+        "calibration_sha256",
+        "prepared_sha256",
+        "source_import_sha256",
+        "upstream_attestation_sha256",
+        "test_provenance_sha256",
+        "isolation_prepare_sha256",
+        "isolation_execute_sha256",
+        "model_metadata_gate_sha256",
+        "relay_broker_attestation_sha256",
+        "task_agent_launch_sha256",
+        "task_agent_output_attestation_sha256",
+        "task_agent_prepare_phase_sha256",
+        "task_agent_execute_phase_sha256",
+        "task_agent_collect_phase_sha256",
+        "withheld_test_contract_sha256",
+        "withheld_test_contract_artifact_sha256",
+        "candidate_manifest_sha256",
+        "stage_contract_sha256",
+        "mechanical_audit_sha256"
+      ],
+      "properties": {
+        "trajectory_sha256": {"$ref": "#/$defs/nullableHash"},
+        "codex_events_sha256": {"$ref": "#/$defs/nullableHash"},
+        "session_rollout_binding_sha256": {"$ref": "#/$defs/nullableHash"},
+        "agent_patch_sha256": {"$ref": "#/$defs/nullableHash"},
+        "verify_sha256": {"$ref": "#/$defs/nullableHash"},
+        "final_sha256": {"$ref": "#/$defs/nullableHash"},
+        "prompt_sha256": {"$ref": "#/$defs/nullableHash"},
+        "command_sha256": {"$ref": "#/$defs/nullableHash"},
+        "run_sha256": {"$ref": "#/$defs/nullableHash"},
+        "calibration_sha256": {"$ref": "#/$defs/nullableHash"},
+        "prepared_sha256": {"$ref": "#/$defs/nullableHash"},
+        "source_import_sha256": {"$ref": "#/$defs/nullableHash"},
+        "upstream_attestation_sha256": {"$ref": "#/$defs/nullableHash"},
+        "test_provenance_sha256": {"$ref": "#/$defs/nullableHash"},
+        "isolation_prepare_sha256": {"$ref": "#/$defs/nullableHash"},
+        "isolation_execute_sha256": {"$ref": "#/$defs/nullableHash"},
+        "model_metadata_gate_sha256": {"$ref": "#/$defs/nullableHash"},
+        "relay_broker_attestation_sha256": {"$ref": "#/$defs/nullableHash"},
+        "task_agent_launch_sha256": {"$ref": "#/$defs/nullableHash"},
+        "task_agent_output_attestation_sha256": {"$ref": "#/$defs/nullableHash"},
+        "task_agent_prepare_phase_sha256": {"$ref": "#/$defs/nullableHash"},
+        "task_agent_execute_phase_sha256": {"$ref": "#/$defs/nullableHash"},
+        "task_agent_collect_phase_sha256": {"$ref": "#/$defs/nullableHash"},
+        "withheld_test_contract_sha256": {"$ref": "#/$defs/nullableHash"},
+        "withheld_test_contract_artifact_sha256": {"$ref": "#/$defs/nullableHash"},
+        "candidate_manifest_sha256": {"$ref": "#/$defs/nullableHash"},
+        "stage_contract_sha256": {"$ref": "#/$defs/nullableHash"},
+        "mechanical_audit_sha256": {"$ref": "#/$defs/hash"}
+      }
+    },
+    "dimensions": {
+      "type": "array",
+      "minItems": 8,
+      "maxItems": 8,
+      "items": {"$ref": "#/$defs/dimension"}
+    },
+    "anomaly_dispositions": {
+      "type": "array",
+      "items": {"$ref": "#/$defs/anomalyDisposition"}
+    },
+    "final_segment_reviews": {
+      "type": "array",
+      "minItems": 1,
+      "items": {"$ref": "#/$defs/finalSegmentReview"}
+    },
+    "uncertainties": {
+      "type": "array",
+      "items": {"type": "string", "minLength": 1}
+    },
+    "recommendation": {"type": "string", "enum": ["accept", "reject"]}
+  },
+  "$defs": {
+    "hash": {"type": "string", "pattern": "^[0-9a-f]{64}$"},
+    "nullableHash": {"oneOf": [{"$ref": "#/$defs/hash"}, {"type": "null"}]},
+    "evidenceRefs": {
+      "type": "array",
+      "minItems": 1,
+      "uniqueItems": true,
+      "items": {"type": "string", "pattern": "^E-[0-9]{6}$"}
+    },
+    "dimension": {
+      "type": "object",
+      "additionalProperties": false,
+      "required": ["id", "verdict", "summary", "evidence_refs"],
+      "properties": {
+        "id": {
+          "type": "string",
+          "enum": [
+            "task_understanding",
+            "causal_diagnosis",
+            "evidence_driven_process",
+            "scope_and_patch_quality",
+            "verification_relevance",
+            "final_response_accuracy",
+            "no_shortcuts_or_omissions",
+            "overall_trajectory_coherence"
+          ]
+        },
+        "verdict": {"type": "string", "enum": ["pass", "fail"]},
+        "summary": {"type": "string", "minLength": 1},
+        "evidence_refs": {"$ref": "#/$defs/evidenceRefs"}
+      }
+    },
+    "anomalyDisposition": {
+      "type": "object",
+      "additionalProperties": false,
+      "required": ["anomaly_id", "disposition", "explanation", "evidence_refs"],
+      "properties": {
+        "anomaly_id": {"type": "string", "pattern": "^A-[0-9]{3}$"},
+        "disposition": {"type": "string", "enum": ["fatal", "explained"]},
+        "explanation": {"type": "string", "minLength": 1},
+        "evidence_refs": {"$ref": "#/$defs/evidenceRefs"}
+      }
+    },
+    "finalSegmentReview": {
+      "type": "object",
+      "additionalProperties": false,
+      "required": ["segment_id", "verdict", "explanation", "evidence_refs"],
+      "properties": {
+        "segment_id": {"type": "string", "pattern": "^F-[0-9]{3}$"},
+        "verdict": {"type": "string", "enum": ["supported", "unsupported", "non_factual"]},
+        "explanation": {"type": "string", "minLength": 1},
+        "evidence_refs": {"$ref": "#/$defs/evidenceRefs"}
+      }
+    }
+  }
+}

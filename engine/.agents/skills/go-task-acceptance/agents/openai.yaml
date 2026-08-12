@@ -1,0 +1,4 @@
+interface:
+  display_name: "Go 任务最终验收"
+  short_description: "执行确定性门禁后的最终验收、洁净发布与十八字段交付完整性核验"
+  default_prompt: "请使用 $go-task-acceptance，完成这个 Go 任务的最终验收、发布与交付核验。"

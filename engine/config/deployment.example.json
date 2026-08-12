@@ -1,0 +1,31 @@
+{
+  "schema_version": 1,
+  "deployment": {
+    "instance_id": "go-srv-01",
+    "runtime_profile": "auto"
+  },
+  "paths": {
+    "state_root": "/var/lib/go-data-factory/control",
+    "runs_root": "/var/lib/go-data-factory/runs",
+    "workspace_root": "/var/lib/go-data-factory/workspaces",
+    "delivery_root": "/var/lib/go-data-factory/delivery",
+    "source_root": "/var/cache/go-data-factory/repositories",
+    "temp_root": "/var/tmp/go-data-factory"
+  },
+  "concurrency": {
+    "controller_slots": 5,
+    "task_agent_slots": 5,
+    "docker_slots": 5,
+    "task_agent_launch_cooldown_seconds": 20,
+    "relay_request_interval_seconds": 120,
+    "job_lease_seconds": 180,
+    "job_heartbeat_seconds": 30
+  },
+  "publication": {
+    "remote": "git@github.com:Hulalalalalalalalalalala/Go_task.git",
+    "branch_template": "{task_type}_{library}_{sequence:03d}"
+  },
+  "delivery": {
+    "template": "/etc/go-data-factory/Goleta-Go 专项数据生产.xlsx"
+  }
+}

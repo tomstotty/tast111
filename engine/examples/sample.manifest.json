@@ -1,0 +1,53 @@
+{
+  "sample_id": "go-000001",
+  "bug_id": "upstream-owner-repo-0001",
+  "task_type": "bugfix",
+  "bug_category": "error",
+  "source": {
+    "repo": "/srv/go-harness/repositories/owner/repo",
+    "base_commit": "aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa",
+    "fix_commit": "bbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbb",
+    "upstream_repo": "https://github.com/owner/repo",
+    "upstream_base_commit": "aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa",
+    "upstream_fix_commit": "bbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbb",
+    "source_import_evidence": "/srv/go-harness/state/source-imports/go-000001/source-import.json",
+    "source_import_evidence_sha256": "cccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccc",
+    "license_spdx": "MIT",
+    "license_confirmed": true,
+    "not_from_benchmark": true
+  },
+  "go_version": {
+    "toolchain": "1.22.12",
+    "go_mod": "1.22",
+    "gotooolchain": "local"
+  },
+  "reproduction": {
+    "verify_cmds": ["go test ./path/to/package -run TestTarget -count=1"],
+    "unit_test_cmds": ["go test ./path/to/package -count=1"],
+    "integration_test_cmds": ["go test ./... -count=1"],
+    "regression_cmds": ["go test ./... -count=1"],
+    "repeat": 20,
+    "expected": "deterministic"
+  },
+  "runner": {
+    "type": "docker",
+    "image": "golang:1.22.12",
+    "network": "none",
+    "timeout_seconds": 900
+  },
+  "user_query": "项目当前有个功能异常，麻烦你结合现有代码排查并修好，尽量别影响其他行为。",
+  "gold_root_cause": {
+    "file": "path/to/file.go",
+    "symbol": "FunctionName",
+    "mechanism": "用一句可验证的话描述失效机制。",
+    "evidence": ["修复 commit 中该符号的行为变更"]
+  },
+  "success_criteria": [
+    "目标复现从失败变为通过",
+    "回归测试通过",
+    "未修改测试来规避问题"
+  ],
+  "generator": {
+    "model": "model_hub/glm-52-coding"
+  }
+}

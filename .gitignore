@@ -1,0 +1,59 @@
+# Runtime state is always outside the source checkout.
+/factory-controller/
+/Go_task/
+/runtime/
+/state/
+/runs/
+/sources/
+/workspaces/
+/temp/
+/retired/
+/delivery/
+
+# Engine-local production state and task material.
+/engine/.factory/
+/engine/runs/
+/engine/sources/
+/engine/samples/
+/engine/candidates/
+/engine/deliverables/
+/engine/campaigns/
+/engine/reports/
+/engine/fixtures/source-repos/chunk-tail/
+/engine/fixtures/source-repos/error-wrap/
+
+# Credentials, local deployment overlays, sessions and raw evidence.
+.env
+.env.*
+*.env
+!*.env.example
+tools.env
+/deployment.json
+/deployment.*.json
+.codex/
+.codex-tmp/
+*.jsonl
+*.sqlite
+*.sqlite3
+*.sqlite3-*
+*.db
+*.db-*
+*.log
+
+# Generated workbooks: only the canonical blank template is versioned.
+*.xlsx
+!templates/Goleta-Go 专项数据生产.xlsx
+~$*.xlsx
+
+# Language and editor caches.
+__pycache__/
+.pytest_cache/
+*.py[cod]
+node_modules/
+*.tmp
+*.bak
+*.swp
+.DS_Store
+Thumbs.db
+.idea/
+.vscode/

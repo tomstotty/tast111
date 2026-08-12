@@ -1,0 +1,40 @@
+# Go 数据工厂运行状态与生产产物（均可由源码和 manifest 重建）
+/.factory/
+/runs/
+/campaigns/
+/reports/
+/deliverables/
+
+# 本地下载的上游源码与恢复后的 fixture 工作仓库由各目录内的 .gitignore 管理
+# sources/.gitignore 与 fixtures/source-repos/.gitignore 本身仍需纳入版本控制
+
+# Python 测试与解释器缓存
+__pycache__/
+.pytest_cache/
+*.py[cod]
+.coverage
+coverage.xml
+htmlcov/
+
+# Go 编译、测试与分析产物
+*.exe
+*.test
+*.out
+*.prof
+coverage*.txt
+
+# Node/表格工具的本地依赖与临时锁文件
+/node_modules/
+~$*.xlsx
+
+# 通用临时文件与运行日志
+*.tmp
+*.log
+*.bak
+*.swp
+
+# 编辑器与操作系统元数据
+.DS_Store
+Thumbs.db
+.idea/
+.vscode/
