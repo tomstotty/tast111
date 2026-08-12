@@ -8,6 +8,7 @@ import shutil
 import subprocess
 import sys
 import tempfile
+import threading
 import unittest
 from unittest import mock
 from pathlib import Path
@@ -1686,6 +1687,103 @@ class PrepareTests(unittest.TestCase):
             with self.assertRaisesRegex(factory.FactoryError, "完整 manifest"):
                 factory.verify_run(changed, allow_host_exec=False)
         latest.assert_not_called()
+
+    def test_failed_force_rebuild_cannot_erase_manifest_freeze(self):
+        repo, base, fix = self.make_repo()
+        data = valid_manifest(str(repo))
+        data["sample_id"] = "go-test-failed-force-keeps-freeze"
+        data["source"]["base_commit"] = base
+        data["source"]["fix_commit"] = fix
+        self.attach_source_evidence(data)
+        with mock.patch.object(factory, "require_automated_source_policy"), mock.patch.object(
+            factory, "fetch_github_upstream_attestation", side_effect=self.fake_upstream_attestation
+        ):
+            factory.prepare(data, force=False)
+
+        freeze_path = factory.manifest_freeze_path(data)
+        frozen_bytes = freeze_path.read_bytes()
+        with mock.patch.object(factory, "require_automated_source_policy"), mock.patch.object(
+            factory, "fetch_github_upstream_attestation", side_effect=self.fake_upstream_attestation
+        ), mock.patch.object(
+            factory, "safe_extract_tar", side_effect=factory.FactoryError("forced rebuild failure")
+        ):
+            with self.assertRaisesRegex(factory.FactoryError, "forced rebuild failure"):
+                factory.prepare(data, force=True)
+
+        self.assertEqual(frozen_bytes, freeze_path.read_bytes())
+        changed = copy.deepcopy(data)
+        changed["gold_root_cause"]["mechanism"] = "失败重建后试图改写的金标"
+        with mock.patch.object(factory, "fetch_github_upstream_attestation") as exact_fetch:
+            with self.assertRaisesRegex(factory.FactoryError, "不可变控制记录"):
+                factory.prepare(changed, force=True)
+        exact_fetch.assert_not_called()
+        self.assertEqual(frozen_bytes, freeze_path.read_bytes())
+
+    def test_prepare_serializes_the_complete_sample_transaction(self):
+        data = valid_manifest(str(self.root / "unused-repo"))
+        data["sample_id"] = "go-test-prepare-transaction-lock"
+        entered = threading.Event()
+        release = threading.Event()
+        results = []
+        errors = []
+
+        def blocking_prepare(_data, _force):
+            entered.set()
+            if not release.wait(timeout=5):
+                raise AssertionError("prepare transaction test timed out")
+            return {"sample_id": data["sample_id"]}
+
+        def run_first():
+            try:
+                results.append(factory.prepare(data, force=False))
+            except BaseException as exc:
+                errors.append(exc)
+
+        with mock.patch.object(factory, "_prepare_impl", side_effect=blocking_prepare):
+            worker = threading.Thread(target=run_first, daemon=True)
+            worker.start()
+            try:
+                self.assertTrue(entered.wait(timeout=5))
+                with self.assertRaisesRegex(factory.FactoryError, "全局资源"):
+                    factory.prepare(data, force=True)
+            finally:
+                release.set()
+                worker.join(timeout=5)
+
+        self.assertFalse(worker.is_alive())
+        self.assertEqual([], errors)
+        self.assertEqual([{"sample_id": data["sample_id"]}], results)
+
+    def test_force_can_recover_same_manifest_from_one_sided_state_only(self):
+        repo, base, fix = self.make_repo()
+        data = valid_manifest(str(repo))
+        data["sample_id"] = "go-test-force-recovers-one-sided-state"
+        data["source"]["base_commit"] = base
+        data["source"]["fix_commit"] = fix
+        self.attach_source_evidence(data)
+        with mock.patch.object(factory, "require_automated_source_policy"), mock.patch.object(
+            factory, "fetch_github_upstream_attestation", side_effect=self.fake_upstream_attestation
+        ):
+            factory.prepare(data, force=False)
+
+        state = factory.sample_state(data)
+        (state / "manifest.json").unlink()
+        with self.assertRaisesRegex(factory.FactoryError, "状态不完整"):
+            factory.require_frozen_prepared_manifest(data)
+
+        changed = copy.deepcopy(data)
+        changed["success_criteria"].append("试图改变验收条件")
+        with self.assertRaisesRegex(factory.FactoryError, "不可变控制记录"):
+            factory.require_frozen_prepared_manifest(
+                changed, allow_incomplete_rebuild=True
+            )
+
+        with mock.patch.object(factory, "require_automated_source_policy"), mock.patch.object(
+            factory, "fetch_github_upstream_attestation", side_effect=self.fake_upstream_attestation
+        ):
+            result = factory.prepare(data, force=True)
+        self.assertEqual(data["sample_id"], result["sample_id"])
+        self.assertEqual(data, factory.load_json(state / "manifest.json"))
 
     def test_attest_source_refuses_changes_that_require_reprepare_or_recalibration(self):
         repo, base, fix = self.make_repo()

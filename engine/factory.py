@@ -4746,6 +4746,57 @@ def sample_state(data: dict[str, Any]) -> Path:
     return STATE / "samples" / validated_id(data.get("sample_id"), "sample_id")
 
 
+def manifest_freeze_path(data: dict[str, Any]) -> Path:
+    """Return the immutable manifest identity outside the rebuildable sample tree."""
+    return STATE / "manifest-freezes" / (
+        validated_id(data.get("sample_id"), "sample_id") + ".json"
+    )
+
+
+def manifest_freeze_identity(data: dict[str, Any]) -> dict[str, Any]:
+    return {
+        "schema_version": 1,
+        "sample_id": validated_id(data.get("sample_id"), "sample_id"),
+        "manifest_sha256": manifest_fingerprint(data),
+        "preparation_sha256": preparation_fingerprint(data),
+        "prompt_sha256": hashlib.sha256(agent_prompt(data).encode("utf-8")).hexdigest(),
+    }
+
+
+def persist_manifest_freeze(data: dict[str, Any]) -> dict[str, Any]:
+    """Create or verify the write-once identity before any force rebuild.
+
+    The per-sample workspace is intentionally disposable.  Keeping this small
+    identity in a separate control tree means a failed ``prepare --force`` can
+    never erase the evidence needed to reject a changed acceptance contract.
+    """
+    expected = manifest_freeze_identity(data)
+    sample_id = expected["sample_id"]
+    owner = validated_id(
+        f"freeze-{os.getpid()}-{threading.get_ident()}", "manifest_freeze_owner"
+    )
+    resource = "manifest-freeze-" + hashlib.sha256(sample_id.encode("utf-8")).hexdigest()[:20]
+    lease = acquire_serial_resource_lease(resource, owner, lease_seconds=120, wait_seconds=120)
+    try:
+        path = manifest_freeze_path(data)
+        if os.path.lexists(str(path)):
+            require_trusted_regular_file(path, "样本不可变 manifest 身份")
+            require_no_link_components(path, STATE / "manifest-freezes", "样本不可变 manifest 身份")
+            if load_json(path) != expected:
+                raise FactoryError(
+                    "完整 manifest 已由不可变控制记录冻结；任何字段变更都必须使用新 sample_id"
+                )
+        else:
+            require_no_link_components(
+                path.parent, STATE, "样本不可变 manifest 身份目录"
+            )
+            write_json(path, expected)
+            require_trusted_regular_file(path, "样本不可变 manifest 身份")
+        return expected
+    finally:
+        release_resource_lease(lease)
+
+
 def controller_slot_identity() -> str:
     configured = os.environ.get("GO_FACTORY_INSTANCE_ID")
     if not configured and DEPLOYMENT_SETTINGS is not None:
@@ -4907,8 +4958,10 @@ def _prepare_impl(data: dict[str, Any], force: bool) -> dict[str, Any]:
     # Check before removing any prepared state so a changed prompt, gold field,
     # runner or publication policy cannot erase the evidence that would expose
     # the drift.
-    require_frozen_prepared_manifest(data)
+    require_frozen_prepared_manifest(data, allow_incomplete_rebuild=force)
     require_automated_source_policy(data)
+    # Persist outside STATE/samples before force can delete the rebuildable tree.
+    persist_manifest_freeze(data)
     root = sample_state(data)
     reserved_empty_root = False
     if root.exists():
@@ -5167,15 +5220,29 @@ def _prepare_impl(data: dict[str, Any], force: bool) -> dict[str, Any]:
 
 
 def prepare(data: dict[str, Any], force: bool) -> dict[str, Any]:
-    """Prepare one sample and remove a newly reserved state tree on failure."""
-    root = sample_state(data)
-    existed_before = root.exists()
+    """Prepare one sample under a cross-process, sample-scoped transaction fence."""
+    sample_id = validated_id(data.get("sample_id"), "sample_id")
+    owner = validated_id(
+        f"prepare-{os.getpid()}-{threading.get_ident()}", "sample_prepare_owner"
+    )
+    resource = "sample-prepare-" + hashlib.sha256(sample_id.encode("utf-8")).hexdigest()[:20]
+    lease = acquire_serial_resource_lease(
+        resource,
+        owner,
+        lease_seconds=86400,
+        wait_seconds=0,
+    )
     try:
-        return _prepare_impl(data, force)
-    except Exception:
-        if not existed_before and root.exists():
-            safe_remove_tree(root, STATE / "samples")
-        raise
+        root = sample_state(data)
+        existed_before = root.exists()
+        try:
+            return _prepare_impl(data, force)
+        except Exception:
+            if not existed_before and root.exists():
+                safe_remove_tree(root, STATE / "samples")
+            raise
+    finally:
+        release_resource_lease(lease)
 
 
 def refresh_upstream_attestation(data: dict[str, Any]) -> dict[str, Any]:
@@ -5248,7 +5315,11 @@ def refresh_upstream_attestation(data: dict[str, Any]) -> dict[str, Any]:
     }
 
 
-def require_frozen_prepared_manifest(data: dict[str, Any]) -> dict[str, Any] | None:
+def require_frozen_prepared_manifest(
+    data: dict[str, Any],
+    *,
+    allow_incomplete_rebuild: bool = False,
+) -> dict[str, Any] | None:
     """Require the complete manifest identity to remain immutable after prepare.
 
     Runtime limits, gold metadata, success criteria and publication policy all
@@ -5260,8 +5331,30 @@ def require_frozen_prepared_manifest(data: dict[str, Any]) -> dict[str, Any] | N
     state = sample_state(data)
     manifest_path = state / "manifest.json"
     prepared_path = state / "prepared.json"
-    if not os.path.lexists(str(manifest_path)) and not os.path.lexists(str(prepared_path)):
-        return None
+    freeze_path = manifest_freeze_path(data)
+    frozen_identity = None
+    if os.path.lexists(str(freeze_path)):
+        require_trusted_regular_file(freeze_path, "样本不可变 manifest 身份")
+        require_no_link_components(
+            freeze_path, STATE / "manifest-freezes", "样本不可变 manifest 身份"
+        )
+        frozen_identity = load_json(freeze_path)
+        if frozen_identity != manifest_freeze_identity(data):
+            raise FactoryError(
+                "完整 manifest 已由不可变控制记录冻结；任何字段变更都必须使用新 sample_id"
+            )
+    manifest_exists = os.path.lexists(str(manifest_path))
+    prepared_exists = os.path.lexists(str(prepared_path))
+    if not manifest_exists and not prepared_exists:
+        return frozen_identity
+    if manifest_exists != prepared_exists:
+        if frozen_identity is not None and allow_incomplete_rebuild:
+            return frozen_identity
+        raise FactoryError("已 prepare 样本的 manifest/prepared 状态不完整，拒绝继续")
+    if frozen_identity is None:
+        # Upgrade an older prepared sample before any later force rebuild can
+        # remove its in-tree manifest identity.
+        frozen_identity = persist_manifest_freeze(data)
     for label, path in (("manifest", manifest_path), ("prepared", prepared_path)):
         require_trusted_regular_file(path, f"已 prepare 样本的 {label}")
         require_no_link_components(path, state, f"已 prepare 样本的 {label}")
