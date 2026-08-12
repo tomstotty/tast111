@@ -105,6 +105,10 @@ RUN=/srv/go-harness-runtime/bin
 "$RUN/run-slot-01" repository-campaign register https://github.com/owner/repo5
 ```
 
+登记入口会先读取 `engine/config/default.json` 的历史仓库与 owner 排除表；命中排除项时直接
+记录为 `excluded`，不会进入任何 slot 的可领取队列。后续已完成仓库则由共享 catalog 的
+`exhausted` 状态持续阻止复用。
+
 登记至少五个可用仓库后，每个会话首先原子领取一个不同的仓库；租约文件自动写到
 共享 control 下的 slot 专属文件，另一会话领取同一仓库会失败：
 

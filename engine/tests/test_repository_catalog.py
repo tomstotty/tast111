@@ -68,6 +68,30 @@ class RepositoryCatalogTests(unittest.TestCase):
         with self.assertRaisesRegex(CatalogError, "耗尽或排除"):
             self.catalog.claim("slot-01", key_or_url=self.url)
 
+    def test_registration_policy_excludes_historical_repository_before_claim(self) -> None:
+        url = "https://github.com/ShopSpring/Decimal"
+        reason = repository_campaign.configured_repository_exclusion_reason(url)
+
+        registered = self.catalog.register(url, excluded_reason=reason)
+
+        self.assertEqual("excluded", registered["status"])
+        self.assertIn("历史仓库", registered["terminal_reason"])
+        with self.assertRaisesRegex(CatalogError, "耗尽或排除"):
+            self.catalog.claim("slot-01", key_or_url=url)
+
+    def test_registration_policy_excludes_configured_owner(self) -> None:
+        reason = repository_campaign.configured_repository_exclusion_reason(
+            "https://github.com/CharmBracelet/BubbleTea"
+        )
+        self.assertIn("GitHub owner", reason or "")
+
+    def test_registration_policy_allows_new_repository(self) -> None:
+        self.assertIsNone(
+            repository_campaign.configured_repository_exclusion_reason(
+                "https://github.com/example/new-library"
+            )
+        )
+
     def test_repository_cannot_complete_with_unclassified_candidate(self) -> None:
         lease = self.catalog.claim("slot-01", key_or_url=self.url)
         self.catalog.freeze_scan(lease, "a" * 40, self.candidates())

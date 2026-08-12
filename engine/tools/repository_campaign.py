@@ -15,11 +15,16 @@ from repository_catalog import (  # noqa: E402
     CatalogError,
     RepositoryCatalog,
     RepositoryLease,
+    canonical_repository_url,
     read_repository_lease_proof,
+    repository_key,
     scan_local_git_repository,
     stable_digest,
     write_repository_lease_proof,
 )
+
+
+DEFAULT_CONFIG = Path(__file__).resolve().parents[1] / "config" / "default.json"
 
 
 def database_default() -> Path:
@@ -67,6 +72,43 @@ def production_lease_path(owner: str) -> Path:
 def write_json(path: Path, value: object) -> None:
     path.parent.mkdir(parents=True, exist_ok=True)
     path.write_text(json.dumps(value, ensure_ascii=False, indent=2) + "\n", encoding="utf-8")
+
+
+def configured_repository_exclusion_reason(repository: str) -> str | None:
+    """Return the persistent source-policy exclusion before a campaign is queued."""
+    canonical = canonical_repository_url(repository)
+    try:
+        defaults = json.loads(DEFAULT_CONFIG.read_text(encoding="utf-8"))
+    except (OSError, json.JSONDecodeError) as exc:
+        raise CatalogError(f"无法读取仓库排除策略: {exc}") from exc
+    policy = defaults.get("source_policy")
+    if not isinstance(policy, dict):
+        raise CatalogError("config/default.json 缺少 source_policy")
+
+    excluded_repositories = policy.get("excluded_repositories")
+    excluded_owners = policy.get("excluded_repository_owners")
+    if not isinstance(excluded_repositories, list) or not all(
+        isinstance(value, str) for value in excluded_repositories
+    ):
+        raise CatalogError("source_policy.excluded_repositories 必须是字符串数组")
+    if not isinstance(excluded_owners, list) or not all(
+        isinstance(value, str) and value.strip() for value in excluded_owners
+    ):
+        raise CatalogError("source_policy.excluded_repository_owners 必须是非空字符串数组")
+
+    key = repository_key(canonical)
+    for excluded in excluded_repositories:
+        try:
+            excluded_key = repository_key(excluded)
+        except CatalogError as exc:
+            raise CatalogError(f"排除策略含非法仓库 URL: {excluded!r}") from exc
+        if key == excluded_key:
+            return "source_policy 明确排除的历史仓库"
+
+    owner = key.split("/", 1)[0]
+    if owner in {value.casefold() for value in excluded_owners}:
+        return "source_policy 明确排除的 GitHub owner"
+    return None
 
 
 def parser() -> argparse.ArgumentParser:
@@ -127,7 +169,10 @@ def main() -> int:
     try:
         catalog = RepositoryCatalog(args.database or database_default())
         if args.command == "register":
-            result = catalog.register(args.repository, excluded_reason=args.excluded_reason)
+            exclusion = args.excluded_reason or configured_repository_exclusion_reason(
+                args.repository
+            )
+            result = catalog.register(args.repository, excluded_reason=exclusion)
         elif args.command == "claim":
             runtime_owner = os.environ.get("GO_FACTORY_INSTANCE_ID")
             if runtime_owner is not None and args.owner != runtime_owner:
