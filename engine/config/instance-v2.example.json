@@ -21,7 +21,7 @@
     "delivery_builder": "app\\tools\\build_delivery_workbooks_v2.mjs"
   },
   "publication": {
-    "remote": "git@github.com:OWNER/Go_task.git"
+    "remote": "https://github.com/tomstotty/tast111.git"
   },
   "credentials": {
     "cli_environment_variable": "SUPER_RELAY_KEY"

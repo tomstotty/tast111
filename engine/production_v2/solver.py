@@ -24,6 +24,8 @@ FIXED_CODEX_ARGUMENTS = (
     "exec",
     "--json",
     "--skip-git-repo-check",
+    "--sandbox",
+    "danger-full-access",
     "--config",
     "model_provider=super_relay",
     "--model",

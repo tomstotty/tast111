@@ -72,7 +72,7 @@ powershell -NoProfile -ExecutionPolicy Bypass `
   -File .\deploy\install-v2-windows.ps1 `
   -InstanceRoot 'D:\go-harness-01' `
   -InstanceId 'instance-01' `
-  -PublicationRemote 'git@github.com:OWNER/Go_task.git' `
+  -PublicationRemote 'https://github.com/tomstotty/tast111.git' `
   -AssignmentFile 'D:\catalog\assignments\instance-01.json' `
   -DeliveryTemplate 'D:\templates\Goleta-Go 专项数据生产.xlsx' `
   -ArtifactToolNodeModules 'D:\runtime\node_modules'
