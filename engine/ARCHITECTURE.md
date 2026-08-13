@@ -133,7 +133,7 @@ high =
 
 ## 精确交付边界
 
-正式交付只从最新 `accepted` 且 `published` 已远端复验的 run 构建。目录必须是平面的，只包含 `Goleta-Go 专项数据生产.xlsx` 与工作簿 `trajectory` 列逐一引用的原始 JSONL 文件；任何内部 evidence、审查文件或拒收记录都不能进入。表头、字段序列化和原始轨迹规则见 [README 的“精确十八字段与原始轨迹交付”](README.md#精确十八字段与原始轨迹交付)，并由 `.agents/skills/go-task-acceptance/references/acceptance-and-delivery.md` 约束验收。
+正式交付只从最新 `accepted` 且 `published` 已远端复验的 run 构建。目录必须是平面的，只包含 `Goleta-Go 专项数据生产.xlsx` 与工作簿 `trajectory` 列逐一引用的原始 JSONL 文件；任何内部 evidence、审查文件或拒收记录都不能进入。bugfix 定义中的 `setup.sh` 在 export 前写入 state 下 create-only 的 run 级重建档案，并由 export、formal receipt 和 cleanup preserved evidence 同时绑定；档案存在但漂移时不得回退外置文件。早于该契约且已清理的历史样本，只能在 completed cleanup、formal export 和当前已签收工作簿全部闭合，且从其他受控证据重算的十八字段与旧行逐格一致时才可重建。表头、字段序列化和原始轨迹规则见 [README 的“精确十八字段与原始轨迹交付”](README.md#精确十八字段与原始轨迹交付)，并由 `.agents/skills/go-task-acceptance/references/acceptance-and-delivery.md` 约束验收。
 
 ## 正式交付后的空间回收
 

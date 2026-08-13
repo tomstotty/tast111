@@ -43,7 +43,7 @@
 14. 脚本对最终任务文本、回复、patch、变更路径和重建源码全树执行发布卫生扫描；任何内部控制信息、生成式工具标识、宿主路径、链接、归档或不透明二进制都会失败关闭；新增源码路径还必须由 manifest 逐项批准，所有层级的许可证与 NOTICE 文件必须保持原始字节。
 15. 只有机械审计、控制器审查、独立测试、20 次复现、来源、隔离、发布卫生和哈希全部通过，gate 才给出接受决定并进入 `awaiting_publication`；其余一律进入终态 `rejected`。脚本不自动重做；控制器只能在完整拒收后显式创建全新 run。
 16. 内部数据证据与 GitHub 公开源码严格分离。`publication-prepare` 只从最新 accepted candidate 重新复制源码，丢弃全部旧 `.git` 和运行证据；`publication-push` 只向固定仓库创建同名空历史分支，推送后从远端独立拉取并逐字节复验。导出依赖当前 run 的 published 签收。
-17. `export --promote` 重新打开正式工作簿，核对精确十八字段、当前样本唯一行和同目录原始轨迹字节，并写入独立 `formal-export-receipt.json`；只有这次正式晋升完成后才具备本地清理资格。
+17. `export --promote` 重新打开正式工作簿，核对精确十八字段、当前样本唯一行和同目录原始轨迹字节，并写入独立 `formal-export-receipt.json`；bugfix 的外置 `setup.sh` 会在此前逐字节归档，由 export/formal/cleanup 三层 SHA-256 绑定，供后续全量工作簿重建；只有这次正式晋升完成后才具备本地清理资格。
 18. 正式 export 会把当前 slot 原子标为 `cleanup_required`。同一 slot 下一次领取队列任务、启动新流水线或准备另一题之前，脚本自动完成 cleanup；失败则在领取/准备发生前关闭。清理会再次验证终态 `accepted`、远端逐字节签收、正式工作簿与原始轨迹及内部证据，然后删除该样本全部 run 的 Task capsule、workspace、Go cache、candidate、baseline、oracle、publication source 和独立导入仓库；正式交付与紧凑审查/发布/导出证据保留，并写入可恢复的清理签收。
 
 ## 我们如何校验“高质量轨迹”

@@ -91,7 +91,7 @@ FULL_GIT_SHA = re.compile(r"^[0-9a-f]{40}$")
 CHINESE_TEXT = re.compile(r"[\u3400-\u9fff]")
 LEAK_NAME_PATTERNS = ("gold.patch", "solution.patch", "answer.patch", "private_test", "gold_root_cause")
 PUBLICATION_POLICY_VERSION = 4
-TRAJECTORY_AUDIT_POLICY_VERSION = 3
+TRAJECTORY_AUDIT_POLICY_VERSION = 4
 TRAJECTORY_AUDIT_POLICY_DESCRIPTORS: dict[int, dict[str, Any]] = {
     1: {
         "policy": "trajectory-audit",
@@ -117,6 +117,21 @@ TRAJECTORY_AUDIT_POLICY_DESCRIPTORS: dict[int, dict[str, Any]] = {
         "version": 3,
         "wrapped_test_command_severity": "warning",
         "masked_test_failure_severity": "warning",
+        "repeated_source_edit_severity": "warning",
+        "protected_verification_supplements_postchange_test": True,
+        "protected_verification_is_required_for_bugfix": True,
+        "minimum_target_green_repetitions": 20,
+        "required_green_suites": ["target", "unit", "integration", "regression"],
+        "candidate_and_protected_tests_must_be_bound": True,
+        "relay_interval_binding": "recorded_nonnegative",
+        "relay_paced_wait_count": "unbounded_nonnegative",
+    },
+    4: {
+        "policy": "trajectory-audit",
+        "version": 4,
+        "wrapped_test_command_severity": "warning",
+        "masked_test_failure_severity": "warning",
+        "duplicate_command_without_change_severity": "warning",
         "repeated_source_edit_severity": "warning",
         "protected_verification_supplements_postchange_test": True,
         "protected_verification_is_required_for_bugfix": True,
@@ -12337,6 +12352,9 @@ def trajectory_audit(data: dict[str, Any], run_dir: Path | None = None) -> dict[
             "duplicate_command_without_change",
             "源码状态未变化时重复执行了完全相同的命令",
             record=items[1]["record"],
+            severity=trajectory_audit_policy_descriptor().get(
+                "duplicate_command_without_change_severity", "fatal"
+            ),
         )
 
     def probable_file_views(words: list[str]) -> list[tuple[str, tuple[int, int] | None]]:
@@ -15008,6 +15026,22 @@ def _refresh_delivery_workbooks_unlocked(
         "--template",
         path_argument(template_path),
     ]
+    prior_formal_workbook = (
+        configured_formal_delivery_root() / FORMAL_DELIVERY_WORKBOOK_NAME
+    )
+    if _path_lexists(prior_formal_workbook):
+        require_trusted_regular_file(
+            prior_formal_workbook, "上一版正式交付工作簿"
+        )
+        require_no_link_components(
+            prior_formal_workbook,
+            prior_formal_workbook.parent,
+            "上一版正式交付工作簿",
+        )
+        command.extend([
+            "--attested-workbook",
+            path_argument(prior_formal_workbook),
+        ])
     if promote_output_dir is not None:
         command.extend([
             "--promote",
@@ -15171,6 +15205,189 @@ def configured_formal_delivery_root() -> Path:
     # Non-deployment runs keep generated delivery data under their state root.
     # Server deployments always take the shared root from deployment settings.
     return (STATE / "formal-delivery").resolve()
+
+
+def configured_sample_definitions_root() -> Path:
+    configured = os.environ.get("GO_FACTORY_SAMPLE_DEFINITIONS_ROOT")
+    if configured is not None:
+        if not configured.strip():
+            raise FactoryError("GO_FACTORY_SAMPLE_DEFINITIONS_ROOT 不能为空")
+        root = Path(configured).expanduser()
+        if not root.is_absolute():
+            raise FactoryError("GO_FACTORY_SAMPLE_DEFINITIONS_ROOT 必须是绝对路径")
+    else:
+        root = ROOT / "samples"
+    return root.absolute()
+
+
+def delivery_rebuild_setup_root(data: dict[str, Any], run_dir: Path) -> Path:
+    return (
+        STATE / "delivery-rebuild-inputs"
+        / validated_id(data.get("sample_id"), "sample_id")
+        / validated_id(run_dir.name, "run_id")
+    )
+
+
+def _trusted_sample_definition_setup(
+    data: dict[str, Any],
+) -> tuple[Path, bytes, str]:
+    """Read the exact external setup bytes without following aliases or links."""
+    definitions_root = configured_sample_definitions_root()
+    if not definitions_root.is_dir() or is_link_or_reparse(definitions_root):
+        raise FactoryError("样本定义根目录不存在、不是目录或是链接/reparse point")
+    require_no_link_components(
+        definitions_root, Path(definitions_root.anchor), "样本定义根目录"
+    )
+    sample_id = validated_id(data.get("sample_id"), "sample_id")
+    sample_directory = definitions_root / sample_id
+    if not sample_directory.is_dir() or is_link_or_reparse(sample_directory):
+        raise FactoryError(f"样本定义目录不存在或不可信: {sample_directory}")
+    require_no_link_components(sample_directory, definitions_root, "样本定义目录")
+    manifest_path = sample_directory / "manifest.json"
+    setup_path = sample_directory / "setup.sh"
+    for path, label in (
+        (manifest_path, "样本定义 manifest"),
+        (setup_path, "样本定义 setup.sh"),
+    ):
+        require_trusted_regular_file(path, label)
+        require_no_link_components(path, sample_directory, label)
+    definition = load_json(manifest_path)
+    if (
+        definition.get("sample_id") != sample_id
+        or manifest_fingerprint(definition) != manifest_fingerprint(data)
+    ):
+        raise FactoryError("样本定义 manifest 与当前已冻结 manifest 不一致")
+    setup_bytes = setup_path.read_bytes()
+    if not setup_bytes or len(setup_bytes) > 1024 * 1024:
+        raise FactoryError("样本定义 setup.sh 为空或超过 1 MiB")
+    try:
+        setup_text = setup_bytes.decode("utf-8")
+    except UnicodeDecodeError as exc:
+        raise FactoryError("样本定义 setup.sh 不是 UTF-8") from exc
+    source = data.get("source") if isinstance(data.get("source"), dict) else {}
+    if (
+        str(source.get("upstream_repo") or "") not in setup_text
+        or str(source.get("base_commit") or "") not in setup_text
+    ):
+        raise FactoryError("样本定义 setup.sh 未绑定上游仓库和问题提交 D")
+    return setup_path, setup_bytes, sha256_file(manifest_path)
+
+
+def validate_delivery_rebuild_setup_archive(
+    data: dict[str, Any], run_dir: Path
+) -> dict[str, Any]:
+    archive_root = delivery_rebuild_setup_root(data, run_dir)
+    require_no_link_components(
+        archive_root, STATE / "delivery-rebuild-inputs", "交付重建 setup 档案"
+    )
+    if not archive_root.is_dir() or is_link_or_reparse(archive_root):
+        raise FactoryError("交付重建 setup 档案不存在或不是普通目录")
+    actual_names = {path.name for path in archive_root.iterdir()}
+    if actual_names != {"setup.sh", "setup-receipt.json"}:
+        raise FactoryError("交付重建 setup 档案文件集合不完整")
+    setup_path = archive_root / "setup.sh"
+    receipt_path = archive_root / "setup-receipt.json"
+    for path, label in (
+        (setup_path, "交付重建 setup.sh"),
+        (receipt_path, "交付重建 setup receipt"),
+    ):
+        require_trusted_regular_file(path, label)
+        require_no_link_components(path, archive_root, label)
+    receipt = load_json(receipt_path)
+    setup_bytes = setup_path.read_bytes()
+    source = data.get("source") if isinstance(data.get("source"), dict) else {}
+    try:
+        setup_text = setup_bytes.decode("utf-8")
+    except UnicodeDecodeError as exc:
+        raise FactoryError("交付重建 setup.sh 不是 UTF-8") from exc
+    expected = {
+        "schema_version": 1,
+        "sample_id": validated_id(data.get("sample_id"), "sample_id"),
+        "run_id": validated_id(run_dir.name, "run_id"),
+        "manifest_sha256": manifest_fingerprint(data),
+        "upstream_repo": source.get("upstream_repo"),
+        "base_commit": source.get("base_commit"),
+        "setup_file": "setup.sh",
+        "setup_size": len(setup_bytes),
+        "setup_sha256": hashlib.sha256(setup_bytes).hexdigest(),
+    }
+    if (
+        not isinstance(receipt, dict)
+        or any(receipt.get(key) != value for key, value in expected.items())
+        or not isinstance(receipt.get("definition_manifest_sha256"), str)
+        or re.fullmatch(r"[0-9a-f]{64}", receipt["definition_manifest_sha256"])
+        is None
+        or not isinstance(receipt.get("created_at"), str)
+        or not receipt["created_at"]
+        or str(source.get("upstream_repo") or "") not in setup_text
+        or str(source.get("base_commit") or "") not in setup_text
+    ):
+        raise FactoryError("交付重建 setup 档案的身份或字节绑定无效")
+    return {
+        "archive_id": (
+            f"{validated_id(data.get('sample_id'), 'sample_id')}/"
+            f"{validated_id(run_dir.name, 'run_id')}"
+        ),
+        "setup_file": "setup.sh",
+        "setup_size": len(setup_bytes),
+        "setup_sha256": expected["setup_sha256"],
+        "receipt_file": "setup-receipt.json",
+        "receipt_sha256": sha256_file(receipt_path),
+    }
+
+
+def archive_delivery_rebuild_setup(
+    data: dict[str, Any], run_dir: Path
+) -> dict[str, Any] | None:
+    """Write-once archive of the external setup bytes needed by later exports."""
+    if data.get("task_type") != "bugfix":
+        return None
+    sample_id = validated_id(data.get("sample_id"), "sample_id")
+    owner = validated_id(
+        f"setup-archive-{os.getpid()}-{threading.get_ident()}",
+        "delivery_rebuild_setup_owner",
+    )
+    resource = "delivery-rebuild-setup-" + hashlib.sha256(
+        f"{sample_id}/{run_dir.name}".encode("utf-8")
+    ).hexdigest()[:20]
+    lease = acquire_serial_resource_lease(
+        resource, owner, lease_seconds=120, wait_seconds=120
+    )
+    try:
+        archive_root = delivery_rebuild_setup_root(data, run_dir)
+        if _path_lexists(archive_root):
+            return validate_delivery_rebuild_setup_archive(data, run_dir)
+        _setup_source, setup_bytes, definition_manifest_sha = (
+            _trusted_sample_definition_setup(data)
+        )
+        parent = archive_root.parent
+        parent.mkdir(parents=True, exist_ok=True)
+        require_no_link_components(parent, STATE, "交付重建 setup 档案父目录")
+        staging = Path(tempfile.mkdtemp(prefix=".setup-", dir=parent))
+        try:
+            (staging / "setup.sh").write_bytes(setup_bytes)
+            source = data.get("source") if isinstance(data.get("source"), dict) else {}
+            write_json(staging / "setup-receipt.json", {
+                "schema_version": 1,
+                "sample_id": sample_id,
+                "run_id": validated_id(run_dir.name, "run_id"),
+                "manifest_sha256": manifest_fingerprint(data),
+                "definition_manifest_sha256": definition_manifest_sha,
+                "upstream_repo": source.get("upstream_repo"),
+                "base_commit": source.get("base_commit"),
+                "setup_file": "setup.sh",
+                "setup_size": len(setup_bytes),
+                "setup_sha256": hashlib.sha256(setup_bytes).hexdigest(),
+                "created_at": utc_now(),
+            })
+            staging.replace(archive_root)
+        except BaseException:
+            if staging.exists():
+                safe_remove_tree(staging, parent)
+            raise
+        return validate_delivery_rebuild_setup_archive(data, run_dir)
+    finally:
+        release_resource_lease(lease)
 
 
 def _read_small_xlsx_member(archive: zipfile.ZipFile, name: str) -> bytes:
@@ -15363,6 +15580,12 @@ def write_formal_export_receipt(
     )
     if sha256_file(export_path) != sha256_file(indexed_export):
         raise FactoryError("run export 与内部交付 export 证据不一致")
+    export_record = load_json(export_path)
+    rebuild_setup = None
+    if export_record.get("delivery_rebuild_setup") is not None:
+        rebuild_setup = validate_delivery_rebuild_setup_archive(data, run_dir)
+        if export_record.get("delivery_rebuild_setup") != rebuild_setup:
+            raise FactoryError("正式 export 的 setup 重建档案绑定已漂移")
     file_manifest = promotion.get("file_manifest")
     if not isinstance(file_manifest, list) or not any(
         isinstance(item, dict)
@@ -15390,6 +15613,7 @@ def write_formal_export_receipt(
         ),
         publication_commit_sha=publication.get("commit_sha"),
         publication_tree_sha=publication.get("tree_sha"),
+        delivery_rebuild_setup=rebuild_setup,
         formal_delivery={
             "output_dir": str(output_dir),
             "workbook": {
@@ -15453,6 +15677,7 @@ def export_sample(
     delivery_evidence_dir = (
         STATE / "internal-delivery-evidence" / evidence_bucket / data["sample_id"] / run_dir.name
     )
+    rebuild_setup = archive_delivery_rebuild_setup(data, run_dir)
     record = {
         "visibility": "internal-audit-only",
         "sample_id": data["sample_id"],
@@ -15514,6 +15739,7 @@ def export_sample(
                 / "publication-push-receipt.json"
             ),
         },
+        "delivery_rebuild_setup": rebuild_setup,
     }
     filename = "export.json"
     write_json(run_dir / filename, record)
@@ -15661,6 +15887,21 @@ def formal_export_receipt_valid(data: dict[str, Any], run_dir: Path) -> dict[str
         or receipt.get("manifest_sha256") != manifest_fingerprint(data)
     ):
         raise FactoryError("formal export receipt 与当前 manifest/run 不一致")
+    export_path = run_dir / "export.json"
+    require_trusted_regular_file(export_path, "formal export 绑定的 export.json")
+    require_no_link_components(export_path, run_dir, "formal export 绑定的 export.json")
+    export_record = load_json(export_path)
+    recorded_rebuild_setup = receipt.get("delivery_rebuild_setup")
+    exported_rebuild_setup = export_record.get("delivery_rebuild_setup")
+    if exported_rebuild_setup is not None:
+        current_rebuild_setup = validate_delivery_rebuild_setup_archive(data, run_dir)
+        if (
+            recorded_rebuild_setup != current_rebuild_setup
+            or exported_rebuild_setup != current_rebuild_setup
+        ):
+            raise FactoryError("formal export receipt 的 setup 重建档案绑定已漂移")
+    elif recorded_rebuild_setup is not None:
+        raise FactoryError("formal export receipt 伪造了 export 未声明的 setup 档案")
     formal = receipt.get("formal_delivery")
     if not isinstance(formal, dict):
         raise FactoryError("formal export receipt 缺少交付绑定")
@@ -15720,7 +15961,6 @@ def formal_export_receipt_valid(data: dict[str, Any], run_dir: Path) -> dict[str
         )
     ):
         raise FactoryError("正式、内部与 run 原始 trajectory 的字节绑定已漂移")
-    export_path = run_dir / "export.json"
     if (
         receipt.get("export_sha256") != sha256_file(export_path)
         or sha256_file(indexed_export) != sha256_file(export_path)
@@ -16274,6 +16514,20 @@ def _cleanup_preserved_evidence(data: dict[str, Any], run_dir: Path) -> list[dic
         STATE / "internal-delivery-evidence" / "confirmed" / data["sample_id"]
         / run_dir.name / "evidence-index.json",
     ]
+    export_path = run_dir / "export.json"
+    if export_path.is_file() and not is_link_or_reparse(export_path):
+        exported_rebuild_setup = load_json(export_path).get("delivery_rebuild_setup")
+        if exported_rebuild_setup is not None:
+            current_rebuild_setup = validate_delivery_rebuild_setup_archive(
+                data, run_dir
+            )
+            if exported_rebuild_setup != current_rebuild_setup:
+                raise FactoryError("cleanup 前 setup 重建档案与 export 绑定已漂移")
+            archive_root = delivery_rebuild_setup_root(data, run_dir)
+            candidates.extend([
+                archive_root / "setup.sh",
+                archive_root / "setup-receipt.json",
+            ])
     prepared_path = sample_state(data) / "prepared.json"
     if _path_lexists(prepared_path):
         require_trusted_regular_file(prepared_path, "cleanup prepared 证据")
@@ -16324,6 +16578,8 @@ def _cleanup_preserved_evidence(data: dict[str, Any], run_dir: Path) -> list[dic
         "publication-push-receipt.json",
         "evidence-index.json",
     }
+    if any(Path(path).name == "setup-receipt.json" for path in candidates):
+        required_names.update({"setup.sh", "setup-receipt.json"})
     present_names = {Path(item["path"]).name for item in records}
     missing = sorted(required_names - present_names)
     if missing:

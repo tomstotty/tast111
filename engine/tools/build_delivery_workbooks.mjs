@@ -281,6 +281,367 @@ async function loadRegularJson(target, label) {
   return JSON.parse(await fs.readFile(target, "utf8"));
 }
 
+async function regularFileRecord(target, label) {
+  await assertNoLinkOrReparsePathChain(target, label);
+  const stats = await fs.lstat(target);
+  if (!stats.isFile() || stats.isSymbolicLink()) {
+    throw new Error(`${label} 必须是普通文件`);
+  }
+  return { path: target, size: stats.size, sha256: await fileSha256(target) };
+}
+
+function exactPreservedFile(receipt, targetRecord, label) {
+  const preserved = receipt?.preserved_evidence;
+  if (!Array.isArray(preserved)) {
+    throw new Error(`${label} cleanup receipt 缺少 preserved_evidence`);
+  }
+  const matches = preserved.filter((item) => (
+    item
+    && typeof item === "object"
+    && path.basename(String(item.path ?? "")) === path.basename(targetRecord.path)
+    && item.size === targetRecord.size
+    && item.sha256 === targetRecord.sha256
+  ));
+  if (matches.length !== 1) {
+    throw new Error(`${label} 没有被 completed cleanup receipt 唯一绑定`);
+  }
+}
+
+function trustedManifestShas(entry) {
+  const values = new Set([canonicalSha256(entry.manifest)]);
+  if (SHA256.test(String(entry.run?.input_manifest_sha256 ?? ""))) {
+    // loadLatestRecords already proved either exact identity or the accepted
+    // preparation-compatible migration binding before constructing `entry`.
+    values.add(entry.run.input_manifest_sha256);
+  }
+  return values;
+}
+
+function requireTrustedManifestSha(entry, value, label) {
+  if (!trustedManifestShas(entry).has(value)) {
+    throw new Error(`${label} 的 manifest SHA 不属于当前已验证冻结身份`);
+  }
+  return value;
+}
+
+async function requireCompletedCleanupReceipt(
+  entry,
+  requiredFiles,
+  expectedManifestSha,
+) {
+  const receiptPath = path.join(
+    entry.stateRoot,
+    "cleanup-receipts",
+    entry.manifest.sample_id,
+    entry.runId,
+    "cleanup-receipt.json",
+  );
+  const receiptRecord = await regularFileRecord(receiptPath, "completed cleanup receipt");
+  const receipt = await loadRegularJson(receiptPath, "completed cleanup receipt");
+  const byName = new Map(requiredFiles.map((item) => [path.basename(item.path), item]));
+  const preflight = receipt?.preflight;
+  const gateRecord = await regularFileRecord(
+    path.join(entry.runDir, "gate.json"),
+    "cleanup-bound gate.json",
+  );
+  if (
+    receipt?.schema_version !== 1
+    || receipt?.flow !== "maintenance"
+    || receipt?.stage !== "post-delivery-cleanup"
+    || receipt?.status !== "completed"
+    || receipt?.sample_id !== entry.manifest.sample_id
+    || receipt?.run_id !== entry.runId
+    || receipt?.manifest_sha256 !== expectedManifestSha
+    || !nonemptyString(receipt?.started_at)
+    || !nonemptyString(receipt?.finished_at)
+    || receipt?.updated_at !== receipt?.finished_at
+    || !Array.isArray(receipt?.targets)
+    || receipt.targets.length === 0
+    || receipt.targets.some((item) => item?.after?.exists !== false)
+    || !Number.isInteger(receipt?.bytes_reclaimed)
+    || receipt.bytes_reclaimed < 0
+    || !Number.isInteger(receipt?.files_removed)
+    || receipt.files_removed < 0
+    || !preflight
+    || typeof preflight !== "object"
+    || preflight?.gate_sha256 !== gateRecord.sha256
+    || preflight?.publication_push_receipt_sha256 !== entry.publication.receipt_sha256
+    || (byName.has("export.json")
+      && preflight?.export_sha256 !== byName.get("export.json").sha256)
+    || (byName.has("formal-export-receipt.json")
+      && preflight?.formal_export?.receipt_sha256
+        !== byName.get("formal-export-receipt.json").sha256)
+  ) {
+    throw new Error(`${receiptPath} 不是当前 sample/run 的完整 completed cleanup receipt`);
+  }
+  for (const item of requiredFiles) exactPreservedFile(receipt, item, item.path);
+  return { receipt, receiptRecord };
+}
+
+async function loadEvidenceIndex(entry) {
+  const evidenceDirectory = path.join(
+    entry.stateRoot,
+    "internal-delivery-evidence",
+    "confirmed",
+    entry.manifest.sample_id,
+    entry.runId,
+  );
+  const indexPath = path.join(evidenceDirectory, "evidence-index.json");
+  const indexRecord = await regularFileRecord(indexPath, "internal delivery evidence-index");
+  const index = await loadRegularJson(indexPath, "internal delivery evidence-index");
+  if (
+    index?.schema_version !== 1
+    || index?.sample_id !== entry.manifest.sample_id
+    || index?.run_id !== entry.runId
+    || !Array.isArray(index?.files)
+  ) {
+    throw new Error(`${indexPath} 与当前 sample/run 的交付证据身份不一致`);
+  }
+  return { evidenceDirectory, index, indexRecord };
+}
+
+async function indexedEvidenceFile(evidence, name, expectedRecord, label) {
+  const target = await regularFileRecord(
+    path.join(evidence.evidenceDirectory, name),
+    label,
+  );
+  const matches = evidence.index.files.filter((item) => (
+    item?.name === name
+    && item?.size === target.size
+    && item?.sha256 === target.sha256
+  ));
+  if (
+    matches.length !== 1
+    || target.size !== expectedRecord.size
+    || target.sha256 !== expectedRecord.sha256
+  ) {
+    throw new Error(`${label} 与 evidence-index 或 run 原始文件不一致`);
+  }
+  return target;
+}
+
+async function validateArchivedSetup(entry) {
+  const archiveRoot = path.join(
+    entry.stateRoot,
+    "delivery-rebuild-inputs",
+    entry.manifest.sample_id,
+    entry.runId,
+  );
+  const recordBinding = entry.record?.delivery_rebuild_setup;
+  if (!(await exists(archiveRoot))) {
+    if (recordBinding !== undefined && recordBinding !== null) {
+      throw new Error(`${entry.sourcePath} 绑定的 setup 重建档案已缺失`);
+    }
+    return null;
+  }
+  await assertNoLinkOrReparsePathChain(archiveRoot, "setup 重建档案");
+  const archiveStats = await fs.lstat(archiveRoot);
+  if (!archiveStats.isDirectory() || archiveStats.isSymbolicLink()) {
+    throw new Error("setup 重建档案必须是非链接目录");
+  }
+  const names = (await fs.readdir(archiveRoot)).sort();
+  if (JSON.stringify(names) !== JSON.stringify(["setup-receipt.json", "setup.sh"])) {
+    throw new Error("setup 重建档案文件集合不完整");
+  }
+  const setupRecord = await regularFileRecord(path.join(archiveRoot, "setup.sh"), "archived setup.sh");
+  const receiptRecord = await regularFileRecord(
+    path.join(archiveRoot, "setup-receipt.json"),
+    "setup archive receipt",
+  );
+  const receipt = await loadRegularJson(receiptRecord.path, "setup archive receipt");
+  const source = entry.manifest.source ?? {};
+  if (
+    receipt?.schema_version !== 1
+    || receipt?.sample_id !== entry.manifest.sample_id
+    || receipt?.run_id !== entry.runId
+    || receipt?.manifest_sha256 !== canonicalSha256(entry.manifest)
+    || receipt?.upstream_repo !== source.upstream_repo
+    || receipt?.base_commit !== source.base_commit
+    || receipt?.setup_file !== "setup.sh"
+    || receipt?.setup_size !== setupRecord.size
+    || receipt?.setup_sha256 !== setupRecord.sha256
+    || !SHA256.test(String(receipt?.definition_manifest_sha256 ?? ""))
+    || !nonemptyString(receipt?.created_at)
+  ) {
+    throw new Error(`${receiptRecord.path} 的 setup 档案身份或字节绑定无效`);
+  }
+  const expectedBinding = {
+    archive_id: `${entry.manifest.sample_id}/${entry.runId}`,
+    setup_file: "setup.sh",
+    setup_size: setupRecord.size,
+    setup_sha256: setupRecord.sha256,
+    receipt_file: "setup-receipt.json",
+    receipt_sha256: receiptRecord.sha256,
+  };
+  if (
+    !recordBinding
+    || typeof recordBinding !== "object"
+    || canonicalJson(recordBinding) !== canonicalJson(expectedBinding)
+  ) {
+    throw new Error(`${entry.sourcePath} 的 export 未精确绑定 setup 重建档案`);
+  }
+  const setup = await fs.readFile(setupRecord.path, "utf8");
+  if (!setup.includes(source.upstream_repo) || !setup.includes(source.base_commit)) {
+    throw new Error("archived setup.sh 未绑定上游仓库和问题提交 D");
+  }
+  return { setup, setupRecord, receiptRecord, binding: expectedBinding };
+}
+
+async function requireFormalReceiptForArchive(entry, archive) {
+  const receiptPath = path.join(entry.runDir, "formal-export-receipt.json");
+  const receiptRecord = await regularFileRecord(receiptPath, "formal export receipt");
+  const receipt = await loadRegularJson(receiptPath, "formal export receipt");
+  const exportRecord = await regularFileRecord(entry.sourcePath, "archived setup export.json");
+  const evidence = await loadEvidenceIndex(entry);
+  await indexedEvidenceFile(
+    evidence, "export.json", exportRecord, "archived setup export evidence",
+  );
+  const expectedManifestSha = canonicalSha256(entry.manifest);
+  if (
+    receipt?.schema_version !== 1
+    || receipt?.flow !== "pipeline"
+    || receipt?.stage !== "export"
+    || receipt?.status !== "completed"
+    || receipt?.sample_id !== entry.manifest.sample_id
+    || receipt?.run_id !== entry.runId
+    || receipt?.manifest_sha256 !== expectedManifestSha
+    || receipt?.export_sha256 !== exportRecord.sha256
+    || receipt?.evidence_index_sha256 !== evidence.indexRecord.sha256
+    || canonicalJson(receipt?.delivery_rebuild_setup) !== canonicalJson(archive.binding)
+  ) {
+    throw new Error(`${receiptPath} 未绑定当前 setup 重建档案`);
+  }
+  return {
+    receipt,
+    receiptRecord,
+    exportRecord,
+    indexRecord: evidence.indexRecord,
+    manifestSha256: expectedManifestSha,
+  };
+}
+
+async function validateLegacyCleanedEvidence(entry) {
+  const exportRecord = await regularFileRecord(entry.sourcePath, "legacy cleaned export.json");
+  const formalPath = path.join(entry.runDir, "formal-export-receipt.json");
+  const formalRecord = await regularFileRecord(formalPath, "legacy formal export receipt");
+  const formal = await loadRegularJson(formalPath, "legacy formal export receipt");
+  const evidence = await loadEvidenceIndex(entry);
+  await indexedEvidenceFile(
+    evidence, "export.json", exportRecord, "legacy cleaned export evidence",
+  );
+  const formalManifestSha = requireTrustedManifestSha(
+    entry,
+    formal?.manifest_sha256,
+    formalPath,
+  );
+  if (
+    formal?.schema_version !== 1
+    || formal?.flow !== "pipeline"
+    || formal?.stage !== "export"
+    || formal?.status !== "completed"
+    || formal?.sample_id !== entry.manifest.sample_id
+    || formal?.run_id !== entry.runId
+    || formal?.export_sha256 !== exportRecord.sha256
+    || formal?.evidence_index_sha256 !== evidence.indexRecord.sha256
+    || formal?.formal_delivery?.workbook_verification?.matching_rows !== 1
+  ) {
+    throw new Error(`${formalPath} 不能证明旧样本已完成正式表格交付`);
+  }
+  await requireCompletedCleanupReceipt(
+    entry,
+    [exportRecord, formalRecord, evidence.indexRecord],
+    formalManifestSha,
+  );
+  return formalManifestSha;
+}
+
+function deliveryRowKey(sampleId, trajectoryName) {
+  return `${sampleId}\0${trajectoryName}`;
+}
+
+async function loadAttestedPriorRows(artifact, rawWorkbook, entries) {
+  const result = { attested: false, rows: new Map(), workbook: null };
+  if (!rawWorkbook || !(await exists(rawWorkbook))) return result;
+  const workbookRecord = await regularFileRecord(rawWorkbook, "prior formal delivery workbook");
+  const expectedHeaders = Object.fromEntries(
+    HEADERS.map((value, index) => [String.fromCharCode("A".charCodeAt(0) + index), value]),
+  );
+  let attestingReceipt = null;
+  for (const entry of entries) {
+    const receiptPath = path.join(entry.runDir, "formal-export-receipt.json");
+    if (!(await exists(receiptPath))) continue;
+    try {
+      await regularFileRecord(receiptPath, "formal export receipt");
+      const receipt = await loadRegularJson(receiptPath, "formal export receipt");
+      const exportRecord = await regularFileRecord(entry.sourcePath, "attesting export.json");
+      const evidence = await loadEvidenceIndex(entry);
+      await indexedEvidenceFile(
+        evidence, "export.json", exportRecord, "attesting export evidence",
+      );
+      const formal = receipt?.formal_delivery;
+      const workbook = formal?.workbook;
+      const receiptManifestTrusted = trustedManifestShas(entry).has(
+        receipt?.manifest_sha256,
+      );
+      const workbookManifest = Array.isArray(formal?.file_manifest)
+        ? formal.file_manifest.filter((item) => (
+          item?.name === TEMPLATE_FILENAME
+          && item?.size === workbookRecord.size
+          && item?.sha256 === workbookRecord.sha256
+        ))
+        : [];
+      if (
+        receipt?.schema_version === 1
+        && receipt?.flow === "pipeline"
+        && receipt?.stage === "export"
+        && receipt?.status === "completed"
+        && receipt?.sample_id === entry.manifest.sample_id
+        && receipt?.run_id === entry.runId
+        && receiptManifestTrusted
+        && receipt?.export_sha256 === exportRecord.sha256
+        && receipt?.evidence_index_sha256 === evidence.indexRecord.sha256
+        && receipt?.publication_push_receipt_sha256 === entry.publication.receipt_sha256
+        && workbook?.name === TEMPLATE_FILENAME
+        && workbook?.size === workbookRecord.size
+        && workbook?.sha256 === workbookRecord.sha256
+        && workbookManifest.length === 1
+        && formal?.workbook_verification?.headers_sha256 === canonicalSha256(expectedHeaders)
+        && formal?.workbook_verification?.matching_rows === 1
+      ) {
+        attestingReceipt = receiptPath;
+        break;
+      }
+    } catch {
+      // A non-matching receipt cannot attest this workbook.  Another accepted
+      // run may be the one that last promoted the shared bundle.
+    }
+  }
+  if (!attestingReceipt) return result;
+
+  const { FileBlob, SpreadsheetFile } = artifact;
+  const workbook = await SpreadsheetFile.importXlsx(await FileBlob.load(rawWorkbook));
+  const sheet = workbook.worksheets.getItem(TEMPLATE_SHEET);
+  const values = sheet.getUsedRange(true)?.values ?? [];
+  if (JSON.stringify(values[0] ?? []) !== JSON.stringify(HEADERS)) {
+    throw new Error("prior formal delivery workbook 的 18 列表头已漂移");
+  }
+  const rows = new Map();
+  for (const row of values.slice(1)) {
+    if (!generatedDeliveryRow(row)) continue;
+    const key = deliveryRowKey(row[0], row[10]);
+    if (rows.has(key)) {
+      throw new Error(`prior formal delivery workbook 含重复交付行: ${row[0]}`);
+    }
+    rows.set(key, row.slice(0, HEADERS.length));
+  }
+  return {
+    attested: true,
+    rows,
+    workbook: workbookRecord,
+    attesting_receipt: attestingReceipt,
+  };
+}
+
 function nonemptyString(value) {
   return typeof value === "string" && value.trim().length > 0;
 }
@@ -557,6 +918,7 @@ export async function loadLatestRecords(stateRoot, runsRoot, publicationRemote) 
       const current = latest.get(sampleId);
       const entry = {
         bucket,
+        stateRoot,
         record,
         sourcePath,
         runDir,
@@ -787,7 +1149,7 @@ function harnessCell(entry) {
   return typeof version === "string" && version.trim() ? version.trim() : "Codex CLI";
 }
 
-async function validateEntry(entry, samplesRoot) {
+async function validateEntry(entry, samplesRoot, priorRows) {
   const record = entry.record;
   const manifest = entry.manifest;
   const alwaysRequired = [
@@ -806,6 +1168,9 @@ async function validateEntry(entry, samplesRoot) {
     || record.bug_category !== manifest.bug_category
   ) {
     throw new Error(`${entry.sourcePath} 的标识字段与绑定 manifest 不一致`);
+  }
+  if (typeof manifest.generator?.model !== "string" || !manifest.generator.model) {
+    throw new Error(`${entry.sourcePath} 的绑定 manifest 缺少 generator.model`);
   }
   if (manifest.task_type === "bugfix") {
     const targetCommands = manifest.reproduction?.verify_cmds;
@@ -845,32 +1210,60 @@ async function validateEntry(entry, samplesRoot) {
       `${entry.sourcePath} 对应的 setup.sh`,
       { allowMissing: true },
     );
-    if (!(await exists(setupPath))) {
-      throw new Error(`${entry.sourcePath} 对应的 setup.sh 不存在: ${setupPath}`);
+    const archived = await validateArchivedSetup(entry);
+    if (await exists(setupPath)) {
+      const setupRecord = await regularFileRecord(
+        setupPath,
+        `${entry.sourcePath} 对应的 setup.sh`,
+      );
+      const setup = await fs.readFile(setupPath, "utf8");
+      if (!setup.includes(manifest.source.upstream_repo) || !setup.includes(manifest.source.base_commit)) {
+        throw new Error(`${entry.sourcePath} 对应的 setup.sh 未绑定上游仓库和问题提交 D`);
+      }
+      if (archived && archived.setupRecord.sha256 !== setupRecord.sha256) {
+        throw new Error(`${entry.sourcePath} 的 live setup.sh 与已冻结重建档案不一致`);
+      }
+      return null;
     }
-    const setupStats = await fs.lstat(setupPath);
-    if (!setupStats.isFile() || setupStats.isSymbolicLink()) {
-      throw new Error(`${entry.sourcePath} 对应的 setup.sh 必须是普通文件`);
+
+    if (archived) {
+      const formal = await requireFormalReceiptForArchive(entry, archived);
+      await requireCompletedCleanupReceipt(entry, [
+        archived.setupRecord,
+        archived.receiptRecord,
+        formal.receiptRecord,
+        formal.exportRecord,
+        formal.indexRecord,
+      ], formal.manifestSha256);
+      return null;
     }
-    const setup = await fs.readFile(setupPath, "utf8");
-    await assertNoLinkOrReparsePathChain(
-      setupPath,
-      `${entry.sourcePath} 对应的 setup.sh`,
-    );
-    if (!setup.includes(manifest.source.upstream_repo) || !setup.includes(manifest.source.base_commit)) {
-      throw new Error(`${entry.sourcePath} 对应的 setup.sh 未绑定上游仓库和问题提交 D`);
+
+    try {
+      await validateLegacyCleanedEvidence(entry);
+    } catch (error) {
+      throw new Error(
+        `${entry.sourcePath} 对应的 setup.sh 不存在: ${setupPath}；`
+          + `且旧样本没有完整的已签收清理证据：`
+          + `${error?.message ?? String(error)}`,
+      );
     }
-  }
-  if (typeof manifest.generator?.model !== "string" || !manifest.generator.model) {
-    throw new Error(`${entry.sourcePath} 的绑定 manifest 缺少 generator.model`);
+    const trajectoryName = generatedTrajectoryNameFor(entry);
+    const key = deliveryRowKey(manifest.sample_id, trajectoryName);
+    const priorRow = priorRows?.attested === true ? priorRows.rows.get(key) : null;
+    if (!priorRow) {
+      throw new Error(
+        `${entry.sourcePath} 对应的 setup.sh 不存在，且无逐字节档案或已签收旧工作簿行`,
+      );
+    }
+    return priorRow;
   }
 }
 
-async function rowFor(entry, samplesRoot) {
+async function rowFor(entry, samplesRoot, priorRows) {
   const task = entry.manifest;
-  await validateEntry(entry, samplesRoot);
+  const attestedLegacyRow = await validateEntry(entry, samplesRoot, priorRows);
   const trajectoryName = generatedTrajectoryNameFor(entry);
-  return [
+  const row = [
     task.sample_id,
     task.source.base_commit.slice(0, 8),
     await sessionId(entry),
@@ -890,9 +1283,26 @@ async function rowFor(entry, samplesRoot) {
     harnessCell(entry),
     task.generator.model,
   ];
+  if (
+    attestedLegacyRow
+    && canonicalJson(attestedLegacyRow) !== canonicalJson(row)
+  ) {
+    throw new Error(
+      `${entry.sourcePath} 从当前受控证据重建的 18 字段与已签收旧行不一致`,
+    );
+  }
+  return row;
 }
 
-async function createWorkbook(artifact, entries, samplesRoot, templatePath, outputPath, renderPath) {
+async function createWorkbook(
+  artifact,
+  entries,
+  samplesRoot,
+  templatePath,
+  outputPath,
+  renderPath,
+  priorRows,
+) {
   const { FileBlob, SpreadsheetFile } = artifact;
   const workbook = await SpreadsheetFile.importXlsx(await FileBlob.load(templatePath));
   const sheet = workbook.worksheets.getItem(TEMPLATE_SHEET);
@@ -902,7 +1312,7 @@ async function createWorkbook(artifact, entries, samplesRoot, templatePath, outp
   }
   const templateExample = sheet.getRange("A2:R2").values?.[0] ?? [];
   const hasLegacyTemplateExample = legacyTemplateExample(templateExample);
-  const rows = await Promise.all(entries.map((entry) => rowFor(entry, samplesRoot)));
+  const rows = await Promise.all(entries.map((entry) => rowFor(entry, samplesRoot, priorRows)));
   const existingRows = sheet.getUsedRange(true)?.values ?? [];
   const existingDeliveryRows = new Map();
   const templateNonemptyRows = [];
@@ -1264,6 +1674,11 @@ async function main() {
   }
   const latest = loaded.records;
   const confirmed = latest.filter((entry) => entry.bucket === "confirmed");
+  const priorRows = await loadAttestedPriorRows(
+    artifact,
+    args["attested-workbook"] ? path.resolve(args["attested-workbook"]) : null,
+    confirmed,
+  );
   const trajectories = await copyTrajectories(confirmed, outputRoot);
 
   const confirmedPath = path.join(outputRoot, "审核通过.xlsx");
@@ -1286,6 +1701,7 @@ async function main() {
       templatePath,
       confirmedPath,
       renderRoot ? path.join(renderRoot, "审核通过.png") : null,
+      priorRows,
     ),
     trajectories,
   };

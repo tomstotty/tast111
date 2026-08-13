@@ -488,6 +488,104 @@ class PostDeliveryCleanupTests(unittest.TestCase):
         self.assertEqual(1, len(migration_records))
         self.assertEqual(factory.sha256_file(migration), migration_records[0]["sha256"])
 
+    def test_delivery_rebuild_setup_archive_is_write_once_and_byte_bound(self) -> None:
+        self.data["task_type"] = "bugfix"
+        definition = self.definitions / self.sample_id
+        definition.mkdir()
+        factory.write_json(definition / "manifest.json", self.data)
+        setup = definition / "setup.sh"
+        setup_bytes = (
+            "#!/usr/bin/env bash\n"
+            f"git clone {self.data['source']['upstream_repo']} \"$1\"\n"
+            f"git -C \"$1\" checkout {self.data['source']['base_commit']}\n"
+        ).encode("utf-8")
+        setup.write_bytes(setup_bytes)
+
+        archived = factory.archive_delivery_rebuild_setup(self.data, self.run_dir)
+        self.assertIsNotNone(archived)
+        self.assertEqual(f"{self.sample_id}/{self.run_id}", archived["archive_id"])
+        self.assertEqual("setup.sh", archived["setup_file"])
+        self.assertEqual("setup-receipt.json", archived["receipt_file"])
+        self.assertEqual(factory.sha256_file(setup), archived["setup_sha256"])
+        self.assertEqual(
+            archived,
+            factory.validate_delivery_rebuild_setup_archive(
+                self.data, self.run_dir
+            ),
+        )
+
+        # The archive is create-only.  A later mutable definition cannot rewrite it.
+        setup.write_text("changed after acceptance\n", encoding="utf-8")
+        self.assertEqual(
+            archived,
+            factory.archive_delivery_rebuild_setup(self.data, self.run_dir),
+        )
+        archived_setup = (
+            factory.delivery_rebuild_setup_root(self.data, self.run_dir)
+            / archived["setup_file"]
+        )
+        self.assertEqual(
+            setup_bytes,
+            archived_setup.read_bytes(),
+        )
+
+        archived_setup.write_bytes(b"tampered\n")
+        with self.assertRaisesRegex(factory.FactoryError, "setup.*绑定无效"):
+            factory.validate_delivery_rebuild_setup_archive(
+                self.data, self.run_dir
+            )
+
+    def test_cleanup_preserves_export_bound_setup_archive(self) -> None:
+        self.data["task_type"] = "bugfix"
+        definition = self.definitions / self.sample_id
+        definition.mkdir()
+        factory.write_json(definition / "manifest.json", self.data)
+        (definition / "setup.sh").write_text(
+            "#!/usr/bin/env bash\n"
+            f"git clone {self.data['source']['upstream_repo']} \"$1\"\n"
+            f"git -C \"$1\" checkout {self.data['source']['base_commit']}\n",
+            encoding="utf-8",
+        )
+        archived = factory.archive_delivery_rebuild_setup(self.data, self.run_dir)
+
+        sample = self.state / "samples" / self.sample_id
+        protected = sample / "protected"
+        required = [
+            self.run_dir / "trajectory.jsonl",
+            self.run_dir / factory.TASK_STDOUT_EVENTS_NAME,
+            self.run_dir / factory.TASK_SESSION_BINDING_NAME,
+            self.run_dir / "verify.json",
+            self.run_dir / "trajectory-audit.json",
+            self.run_dir / "controller-review.json",
+            self.run_dir / "controller-review-validation.json",
+            self.run_dir / "gate.json",
+            self.run_dir / "formal-export-receipt.json",
+            sample / "calibration.json",
+            protected / "upstream-attestation.json",
+            protected / "test-provenance.json",
+            protected / "gold.patch",
+            self.state / "publications" / self.sample_id / self.run_id / "publication-receipt.json",
+            self.state / "publications" / self.sample_id / self.run_id / "publication-push-intent.json",
+            self.state / "publications" / self.sample_id / self.run_id / "publication-push-receipt.json",
+            self.state / "internal-delivery-evidence" / "confirmed" / self.sample_id
+            / self.run_id / "evidence-index.json",
+        ]
+        for path in required:
+            path.parent.mkdir(parents=True, exist_ok=True)
+            path.write_text("{}\n", encoding="utf-8")
+        factory.write_json(
+            self.run_dir / "export.json",
+            {"delivery_rebuild_setup": archived},
+        )
+
+        records = factory._cleanup_preserved_evidence(self.data, self.run_dir)
+        by_name = {Path(item["path"]).name: item for item in records}
+        self.assertEqual(archived["setup_sha256"], by_name["setup.sh"]["sha256"])
+        self.assertEqual(
+            archived["receipt_sha256"],
+            by_name["setup-receipt.json"]["sha256"],
+        )
+
     def test_completed_cleanup_remains_valid_after_slot_lifecycle_becomes_clean(self) -> None:
         _, formal_receipt_path = self._write_cleanup_acceptance_artifacts()
         trajectory = self.run_dir / "trajectory.jsonl"

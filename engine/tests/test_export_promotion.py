@@ -123,6 +123,11 @@ class ExportPromotionTests(unittest.TestCase):
 
     def test_checkout_default_uses_packaged_blank_template_and_state_delivery(self) -> None:
         calls = []
+        prior_formal = (
+            self.state / "formal-delivery" / factory.FORMAL_DELIVERY_WORKBOOK_NAME
+        )
+        prior_formal.parent.mkdir(parents=True)
+        prior_formal.write_bytes(b"attested-prior-workbook")
 
         def invoke(command, **kwargs):
             calls.append(command)
@@ -147,6 +152,8 @@ class ExportPromotionTests(unittest.TestCase):
             str((factory.ROOT.parent / "templates" / factory.FORMAL_DELIVERY_WORKBOOK_NAME).resolve()),
             calls[0][template_index + 1],
         )
+        attested_index = calls[0].index("--attested-workbook")
+        self.assertEqual(str(prior_formal.resolve()), calls[0][attested_index + 1])
     def test_wsl_windows_node_converts_promote_path_both_directions(self) -> None:
         observed = []
 

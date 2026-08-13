@@ -11,6 +11,12 @@ import { fileURLToPath, pathToFileURL } from "node:url";
 const repoRoot = path.resolve(path.dirname(fileURLToPath(import.meta.url)), "..");
 const builder = path.join(repoRoot, "tools", "build_delivery_workbooks.mjs");
 const templateName = "Goleta-Go 专项数据生产.xlsx";
+const HEADERS_FOR_FIXTURE = [
+  "Sample_id", "Bug_id", "session_id", "Task_type", "Bug_category", "repo + setup",
+  "唯一性判断", "go_version", "repro_determinism", "user_query", "trajectory",
+  "verify_cmds", "gold_root_cause", "gold_patch", "success_criteria", "verify_result",
+  "harness", "generator_model",
+];
 const publicationRemote = "git@github.com:Hulalalalalalalalalalala/Go_task.git";
 const nodeModules = process.env.GO_FACTORY_NODE_MODULES
   ?? path.join(os.homedir(), ".cache", "codex-runtimes", "codex-primary-runtime", "dependencies", "node", "node_modules");
@@ -628,6 +634,215 @@ test("published accepted record fills the first data row of the blank 18-column 
     assert.equal(await fileDigest(path.join(summary.promotion.backup, templateName)), templateBefore);
     assert.equal(await fileDigest(template), userTemplateBefore);
     await fs.access(path.join(render, "审核通过.png"));
+
+    const writeRebuildAttestations = async (
+      rebuildSetup = null,
+      rebuildFiles = null,
+      receiptManifestSha = digest(canonicalJson(manifest)),
+    ) => {
+      const exportRecordPath = path.join(runDir, "export.json");
+      const evidenceDirectory = path.join(
+        root, ".factory", "internal-delivery-evidence", "confirmed", sampleId, runId,
+      );
+      await fs.mkdir(evidenceDirectory, { recursive: true });
+      await fs.copyFile(exportRecordPath, path.join(evidenceDirectory, "export.json"));
+      const indexedExport = {
+        name: "export.json",
+        size: (await fs.stat(exportRecordPath)).size,
+        sha256: await fileDigest(exportRecordPath),
+      };
+      const evidenceIndexPath = path.join(evidenceDirectory, "evidence-index.json");
+      await writeJson(evidenceIndexPath, {
+        schema_version: 1,
+        visibility: "internal-audit-only",
+        sample_id: sampleId,
+        run_id: runId,
+        created_at: "2026-08-12T12:01:00.000Z",
+        files: [indexedExport],
+      });
+      const formalWorkbook = path.join(promote, templateName);
+      const workbookRecord = {
+        name: templateName,
+        size: (await fs.stat(formalWorkbook)).size,
+        sha256: await fileDigest(formalWorkbook),
+      };
+      const headerObject = Object.fromEntries(
+        HEADERS_FOR_FIXTURE.map((value, index) => [String.fromCharCode(65 + index), value]),
+      );
+      const formalReceiptPath = path.join(runDir, "formal-export-receipt.json");
+      await writeJson(formalReceiptPath, {
+        schema_version: 1,
+        flow: "pipeline",
+        stage: "export",
+        owner: "script",
+        status: "completed",
+        started_at: "2026-08-12T12:02:00.000Z",
+        updated_at: "2026-08-12T12:02:01.000Z",
+        finished_at: "2026-08-12T12:02:01.000Z",
+        sample_id: sampleId,
+        run_id: runId,
+        manifest_sha256: receiptManifestSha,
+        export_sha256: await fileDigest(exportRecordPath),
+        evidence_index_sha256: await fileDigest(evidenceIndexPath),
+        publication_push_receipt_sha256: await fileDigest(receiptPath),
+        delivery_rebuild_setup: rebuildSetup,
+        formal_delivery: {
+          output_dir: promote,
+          workbook: workbookRecord,
+          trajectory: {
+            name: trajectoryName,
+            size: (await fs.stat(path.join(promote, trajectoryName))).size,
+            sha256: await fileDigest(path.join(promote, trajectoryName)),
+          },
+          file_manifest: [workbookRecord],
+          workbook_verification: {
+            headers_sha256: digest(canonicalJson(headerObject)),
+            matching_rows: 1,
+          },
+        },
+      });
+      const preservedPaths = [exportRecordPath, formalReceiptPath, evidenceIndexPath];
+      if (rebuildSetup) preservedPaths.push(
+        rebuildFiles?.setup,
+        rebuildFiles?.receipt,
+      );
+      const preservedEvidence = [];
+      for (const target of preservedPaths) {
+        preservedEvidence.push({
+          path: target,
+          size: (await fs.stat(target)).size,
+          sha256: await fileDigest(target),
+        });
+      }
+      const cleanupReceiptPath = path.join(
+        root, ".factory", "cleanup-receipts", sampleId, runId, "cleanup-receipt.json",
+      );
+      await writeJson(cleanupReceiptPath, {
+        schema_version: 1,
+        flow: "maintenance",
+        stage: "post-delivery-cleanup",
+        owner: "script",
+        status: "completed",
+        started_at: "2026-08-12T12:03:00.000Z",
+        updated_at: "2026-08-12T12:03:01.000Z",
+        finished_at: "2026-08-12T12:03:01.000Z",
+        sample_id: sampleId,
+        run_id: runId,
+        manifest_sha256: receiptManifestSha,
+        preflight: {
+          gate_sha256: await fileDigest(path.join(runDir, "gate.json")),
+          publication_push_receipt_sha256: await fileDigest(receiptPath),
+          export_sha256: await fileDigest(exportRecordPath),
+          formal_export: { receipt_sha256: await fileDigest(formalReceiptPath) },
+        },
+        preserved_evidence: preservedEvidence,
+        targets: [{ path: "deleted", after: { exists: false } }],
+        bytes_reclaimed: 1,
+        files_removed: 1,
+      });
+      return { cleanupReceiptPath, formalReceiptPath, evidenceIndexPath };
+    };
+
+    await context.test("archived setup survives post-delivery cleanup and is fail-closed", async () => {
+      const archiveRoot = path.join(
+        root, ".factory", "delivery-rebuild-inputs", sampleId, runId,
+      );
+      await fs.mkdir(archiveRoot, { recursive: true });
+      const archivedSetup = path.join(archiveRoot, "setup.sh");
+      const archivedReceipt = path.join(archiveRoot, "setup-receipt.json");
+      await fs.copyFile(setupPath, archivedSetup);
+      await writeJson(archivedReceipt, {
+        schema_version: 1,
+        sample_id: sampleId,
+        run_id: runId,
+        manifest_sha256: digest(canonicalJson(manifest)),
+        definition_manifest_sha256: digest(canonicalJson(manifest)),
+        upstream_repo: provenance.upstream_repo,
+        base_commit: provenance.base_commit,
+        setup_file: "setup.sh",
+        setup_size: (await fs.stat(archivedSetup)).size,
+        setup_sha256: await fileDigest(archivedSetup),
+        created_at: "2026-08-12T12:00:00.000Z",
+      });
+      const rebuildSetup = {
+        // Portable archive identity must survive WSL Python -> Windows Node.
+        archive_id: `${sampleId}/${runId}`,
+        setup_file: "setup.sh",
+        setup_size: (await fs.stat(archivedSetup)).size,
+        setup_sha256: await fileDigest(archivedSetup),
+        receipt_file: "setup-receipt.json",
+        receipt_sha256: await fileDigest(archivedReceipt),
+      };
+      exportRecord.delivery_rebuild_setup = rebuildSetup;
+      await writeJson(exportPath, exportRecord);
+      await writeRebuildAttestations(rebuildSetup, {
+        setup: archivedSetup,
+        receipt: archivedReceipt,
+      });
+      const liveSetupBytes = await fs.readFile(setupPath);
+      await fs.rm(setupPath);
+      try {
+        const archivedResult = runInternalBuilder();
+        assert.equal(archivedResult.status, 0, archivedResult.stderr || archivedResult.stdout);
+        await fs.appendFile(archivedSetup, "# drift\n", "utf8");
+        const drifted = runInternalBuilder();
+        assert.notEqual(drifted.status, 0);
+        assert.match(drifted.stderr, /setup.*(?:绑定无效|档案)/);
+      } finally {
+        await fs.writeFile(setupPath, liveSetupBytes);
+      }
+      delete exportRecord.delivery_rebuild_setup;
+      await writeJson(exportPath, exportRecord);
+      await fs.rm(archiveRoot, { recursive: true, force: true });
+    });
+
+    await context.test("legacy cleaned sample rebuilds only from attested prior workbook row", async () => {
+      const originalRun = structuredClone(run);
+      const originalPrepared = structuredClone(prepared);
+      const originalBindings = structuredClone(bindings);
+      const frozenManifestSha = "9".repeat(64);
+      const preparationSha = "8".repeat(64);
+      run.input_manifest_sha256 = frozenManifestSha;
+      run.preparation_sha256 = preparationSha;
+      prepared.preparation_sha256 = preparationSha;
+      await writeJson(path.join(runDir, "run.json"), run);
+      await writeJson(path.join(state, "prepared.json"), prepared);
+      bindings.run_sha256 = await fileDigest(path.join(runDir, "run.json"));
+      bindings.prepared_sha256 = await fileDigest(path.join(state, "prepared.json"));
+      await writeJson(path.join(runDir, "trajectory-audit.json"), {
+        sample_id: sampleId,
+        run_id: runId,
+        hard_pass: true,
+        artifact_bindings: bindings,
+      });
+      const attestations = await writeRebuildAttestations(
+        null, null, frozenManifestSha,
+      );
+      const liveSetupBytes = await fs.readFile(setupPath);
+      await fs.rm(setupPath);
+      try {
+        const legacyCleaned = runInternalBuilder([
+          "--attested-workbook", path.join(promote, templateName),
+        ]);
+        assert.equal(legacyCleaned.status, 0, legacyCleaned.stderr || legacyCleaned.stdout);
+        await fs.rm(attestations.cleanupReceiptPath);
+        const withoutCleanup = runInternalBuilder([
+          "--attested-workbook", path.join(promote, templateName),
+        ]);
+        assert.notEqual(withoutCleanup.status, 0);
+        assert.match(withoutCleanup.stderr, /setup\.sh 不存在.*cleanup receipt/);
+      } finally {
+        await fs.writeFile(setupPath, liveSetupBytes);
+        await writeJson(path.join(runDir, "run.json"), originalRun);
+        await writeJson(path.join(state, "prepared.json"), originalPrepared);
+        await writeJson(path.join(runDir, "trajectory-audit.json"), {
+          sample_id: sampleId,
+          run_id: runId,
+          hard_pass: true,
+          artifact_bindings: originalBindings,
+        });
+      }
+    });
 
     const rerun = spawnSync(process.execPath, [
       builder,

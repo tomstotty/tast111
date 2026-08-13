@@ -1037,7 +1037,8 @@ class TrajectoryAuditTests(unittest.TestCase):
     def test_trajectory_audit_policy_maps_legacy_and_current_semantics(self) -> None:
         legacy = factory.trajectory_audit_policy_descriptor(1)
         intermediate = factory.trajectory_audit_policy_descriptor(2)
-        current = factory.trajectory_audit_policy_descriptor(3)
+        previous = factory.trajectory_audit_policy_descriptor(3)
+        current = factory.trajectory_audit_policy_descriptor(4)
 
         self.assertEqual("fatal", legacy["wrapped_test_command_severity"])
         self.assertEqual("fatal", legacy["masked_test_failure_severity"])
@@ -1045,11 +1046,14 @@ class TrajectoryAuditTests(unittest.TestCase):
         self.assertEqual("warning", intermediate["wrapped_test_command_severity"])
         self.assertEqual("warning", intermediate["masked_test_failure_severity"])
         self.assertTrue(intermediate["protected_verification_supplements_postchange_test"])
+        self.assertEqual("warning", previous["repeated_source_edit_severity"])
+        self.assertNotIn("duplicate_command_without_change_severity", previous)
+        self.assertEqual("warning", current["duplicate_command_without_change_severity"])
         self.assertEqual("warning", current["repeated_source_edit_severity"])
         self.assertEqual("recorded_nonnegative", current["relay_interval_binding"])
         self.assertNotEqual(
             factory.trajectory_audit_policy_sha256(1),
-            factory.trajectory_audit_policy_sha256(3),
+            factory.trajectory_audit_policy_sha256(4),
         )
         self.assertEqual(
             factory.TRAJECTORY_AUDIT_POLICY_SHA256,
@@ -1100,7 +1104,7 @@ class TrajectoryAuditTests(unittest.TestCase):
         self.assertTrue(report["hard_pass"], report["anomalies"])
         self.assertNotIn("relay_broker_attestation", self.codes(report))
 
-    def test_duplicate_command_without_source_change_fails_efficiency_gate(self) -> None:
+    def test_duplicate_command_without_source_change_is_reviewable_warning(self) -> None:
         events = self.insert_before_change(
             copy.deepcopy(self.run.events),
             "cmd-investigate-again",
@@ -1111,9 +1115,14 @@ class TrajectoryAuditTests(unittest.TestCase):
 
         report = self.run.audit(events)
 
-        self.assertFalse(report["hard_pass"])
-        self.assertFalse(report["checks"]["efficient_tool_use"])
+        self.assertTrue(report["hard_pass"], report["anomalies"])
+        self.assertTrue(report["checks"]["efficient_tool_use"])
         self.assertIn("duplicate_command_without_change", self.codes(report))
+        anomaly = next(
+            item for item in report["anomalies"]
+            if item["code"] == "duplicate_command_without_change"
+        )
+        self.assertEqual("warning", anomaly["severity"])
         self.assertEqual(1, report["counts"]["duplicate_commands_without_change"])
         self.assertIn("repeated_file_view", self.codes(report))
         self.assertEqual(1, report["counts"]["repeated_file_views_without_change"])
