@@ -1852,6 +1852,8 @@ def validate_empty_pre_session_technical_failure(
             )
         )
         or run.get("session_id") not in {None, ""}
+        or run.get("session_rollout_binding_sha256") not in {None, ""}
+        or run.get("codex_events_sha256") not in {None, ""}
     ):
         raise FactoryError("空技术失败轨迹不得伪造或携带部分 session")
 
@@ -1930,6 +1932,44 @@ def validate_empty_pre_session_technical_failure(
         or run.get("relay_broker_attestation_sha256") != sha256_file(broker_path)
     ):
         raise FactoryError("空轨迹只能来自 broker 零请求且无 session 的完整技术拒收")
+
+
+def validate_sealed_technical_failure_session(
+    run_dir: Path,
+    run: dict[str, Any],
+    *,
+    expected_prompt_sha256: str,
+) -> dict[str, Any] | None:
+    """Revalidate one sealed technical run's session without current-manifest state."""
+    trajectory = run_dir / "trajectory.jsonl"
+    require_trusted_regular_file(trajectory, "技术失败 trajectory")
+    require_no_link_components(trajectory, run_dir, "技术失败 trajectory")
+    if trajectory.stat().st_size == 0:
+        validate_empty_pre_session_technical_failure(run_dir, run)
+        return None
+
+    events = run_dir / TASK_STDOUT_EVENTS_NAME
+    binding_path = run_dir / TASK_SESSION_BINDING_NAME
+    for path, label in (
+        (events, "技术失败 stdout events"),
+        (binding_path, "技术失败 session rollout 绑定"),
+    ):
+        require_trusted_regular_file(path, label)
+        require_no_link_components(path, run_dir, label)
+    session = verify_session_rollout_binding(run_dir)
+    one_shot = session.get("rollout_one_shot")
+    if (
+        run.get("session_id") != session.get("session_id")
+        or run.get("session_rollout_binding_sha256") != sha256_file(binding_path)
+        or run.get("codex_events_sha256") != sha256_file(events)
+        or not isinstance(one_shot, dict)
+        or one_shot.get("task_started_count") != 1
+        or one_shot.get("user_message_count") != 1
+        or one_shot.get("prompt_matches") is not True
+        or one_shot.get("user_message_sha256") != expected_prompt_sha256
+    ):
+        raise FactoryError("技术失败 session 没有严格绑定唯一冻结提示及 run 字段")
+    return session
 
 
 def validate_sealed_task_agent_technical_failure(
@@ -2069,24 +2109,11 @@ def validate_sealed_task_agent_technical_failure(
     ):
         raise FactoryError("技术失败封存缺少一提示词、一 session、一次调用的独立账本")
 
-    if (run_dir / "trajectory.jsonl").stat().st_size == 0:
-        validate_empty_pre_session_technical_failure(run_dir, run)
-    else:
-        for name in (TASK_STDOUT_EVENTS_NAME, TASK_SESSION_BINDING_NAME):
-            path = run_dir / name
-            require_trusted_regular_file(path, f"技术失败封存 {name}")
-            require_no_link_components(path, run_dir, f"技术失败封存 {name}")
-        session = verify_session_rollout_binding(run_dir)
-        one_shot = session.get("rollout_one_shot")
-        if (
-            run.get("session_id") not in {None, session.get("session_id")}
-            or not isinstance(one_shot, dict)
-            or one_shot.get("task_started_count") != 1
-            or one_shot.get("user_message_count") != 1
-            or one_shot.get("prompt_matches") is not True
-            or one_shot.get("user_message_sha256") != prompt_sha256
-        ):
-            raise FactoryError("技术失败 session 没有严格绑定唯一冻结提示")
+    validate_sealed_technical_failure_session(
+        run_dir,
+        run,
+        expected_prompt_sha256=prompt_sha256,
+    )
 
     output_attestation = verify_task_agent_output_attestation(data, run_dir)
     output_attestation_sha256 = manifest_fingerprint({
@@ -2318,10 +2345,9 @@ def rejected_run_rerun_evidence(
             "trajectory_audit_sha256": sha256_file(previous_run_dir / "trajectory-audit.json"),
             "submission_audit_sha256": sha256_file(previous_run_dir / "submission-audit.json"),
         }
-        forbidden = (
-            previous_run_dir / "task-agent-collect.json",
-            previous_run_dir / "verify.json",
-            previous_run_dir / "candidate",
+        forbidden = tuple(
+            previous_run_dir / name
+            for name in TECHNICAL_FAILURE_FORBIDDEN_ARTIFACTS
         )
         execution = run.get("agent_execution") if isinstance(run.get("agent_execution"), dict) else {}
         if (
@@ -2450,6 +2476,12 @@ def rejected_run_rerun_evidence(
         or launch.get("prompt_sha256") != frozen_prompt_sha256
     ):
         raise FactoryError("冻结 D 基线或首次题面已漂移，禁止创建重跑工作区")
+    if technical_failure:
+        validate_sealed_technical_failure_session(
+            previous_run_dir,
+            run,
+            expected_prompt_sha256=frozen_prompt_sha256,
+        )
     evidence = {
         "schema_version": 1,
         "sample_id": data["sample_id"],
@@ -7168,6 +7200,11 @@ def archived_rejected_run_attestation(sample_id: str, run_dir: Path) -> dict[str
         rejection_path = run_dir / "technical-failure-rejection.json"
         rejection = load_json(rejection_path)
         execution = run.get("agent_execution") if isinstance(run.get("agent_execution"), dict) else {}
+        validate_sealed_technical_failure_session(
+            run_dir,
+            run,
+            expected_prompt_sha256=own_prompt,
+        )
         expected_raw = {
             key: {
                 "sha256": output_attestation[f"{key}_sha256"],
@@ -7216,7 +7253,10 @@ def archived_rejected_run_attestation(sample_id: str, run_dir: Path) -> dict[str
             or gate.get("technical_failure_reason_codes") != rejection.get("reason_codes")
             or load_json(run_dir / "trajectory-audit.json").get("hard_pass") is not False
             or load_json(run_dir / "submission-audit.json").get("hard_pass") is not False
-            or any((run_dir / name).exists() for name in ("task-agent-collect.json", "verify.json", "candidate"))
+            or any(
+                _path_lexists(run_dir / name)
+                for name in TECHNICAL_FAILURE_FORBIDDEN_ARTIFACTS
+            )
         ):
             raise FactoryError(f"历史技术失败拒收证明不完整: {run_dir.name}")
     else:
@@ -10952,7 +10992,7 @@ def finalize_claimed_task_agent_exception(
             require_same_open_output(path, handle, identity)
             digest, size = open_handle_digest(handle)
             output_values[label] = {"sha256": digest, "bytes": size}
-        verify_session_rollout_binding(run_dir)
+        session_binding = verify_session_rollout_binding(run_dir)
         trajectory_digest, trajectory_size = secure_path_digest(
             run_dir / "trajectory.jsonl", run_dir
         )
@@ -10979,6 +11019,11 @@ def finalize_claimed_task_agent_exception(
         "started_at": metadata.get("started_at") or now,
         "finished_at": now, "returncode": 1, "timed_out": False,
         "duration_seconds": 0.0, "status": "technical-failure",
+        "session_id": session_binding["session_id"],
+        "session_rollout_binding_sha256": sha256_file(
+            run_dir / TASK_SESSION_BINDING_NAME
+        ),
+        "codex_events_sha256": sha256_file(run_dir / TASK_STDOUT_EVENTS_NAME),
         "output_attestation_sha256": manifest_fingerprint({
             key: value for key, value in output_attestation.items() if key != "committed_at"
         }),

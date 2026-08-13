@@ -1392,6 +1392,26 @@ class TrajectoryAuditTests(unittest.TestCase):
         self.assertEqual(empty_prior.name, history["prior_rejected_runs"][-1]["run_id"])
         self.assertTrue(history["prior_rejected_runs"][-1]["trajectory_empty"])
 
+    def test_archived_technical_rejection_detects_broken_controller_review_link(self) -> None:
+        prior = self.run.add_empty_technical_rejected_run()
+        broken_link = prior / "controller-review.json"
+        real_lexists = factory._path_lexists
+        self.assertFalse(broken_link.exists())  # broken links are exists=False, lexists=True
+
+        with (
+            mock.patch.object(
+                factory,
+                "_path_lexists",
+                side_effect=lambda path: (
+                    Path(path) == broken_link or real_lexists(Path(path))
+                ),
+            ),
+            self.assertRaisesRegex(factory.FactoryError, "历史技术失败拒收证明不完整"),
+        ):
+            factory.archived_rejected_run_attestation(
+                self.run.data["sample_id"], prior
+            )
+
     def test_legacy_v2_empty_technical_rejection_remains_valid_history(self) -> None:
         self.run.add_empty_technical_rejected_run(
             run_id="run-legacy", broker_schema_version=2

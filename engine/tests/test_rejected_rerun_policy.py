@@ -340,6 +340,13 @@ class RejectedRunRerunPolicyTests(unittest.TestCase):
                 "preparation_sha256": factory.preparation_fingerprint(self.data),
                 "prompt_sha256": hashlib.sha256(self.prompt.encode("utf-8")).hexdigest(),
                 "workspace_manifest_before_sha256": "a" * 64,
+                "session_id": self.session_id,
+                "session_rollout_binding_sha256": factory.sha256_file(
+                    run_dir / factory.TASK_SESSION_BINDING_NAME
+                ),
+                "codex_events_sha256": factory.sha256_file(
+                    run_dir / factory.TASK_STDOUT_EVENTS_NAME
+                ),
                 "status": "technical-failure",
                 "started_at": "2026-08-12T00:00:00+00:00",
                 "finished_at": "2026-08-12T00:01:00+00:00",
@@ -547,6 +554,35 @@ class RejectedRunRerunPolicyTests(unittest.TestCase):
 
         evidence = factory.rejected_run_rerun_evidence(self.data, previous)
         self.assertEqual("technical_failure", evidence["previous_rejection_kind"])
+
+    def test_technical_rerun_revalidates_sealed_session_binding(self) -> None:
+        previous = self.make_technical_failure_run()
+        binding_path = previous / factory.TASK_SESSION_BINDING_NAME
+        binding_path.unlink()
+
+        with self.assertRaisesRegex(factory.FactoryError, "session rollout"):
+            factory.rejected_run_rerun_evidence(self.data, previous)
+
+    def test_archived_technical_run_rejects_post_seal_binding_tamper(self) -> None:
+        previous = self.make_technical_failure_run()
+        binding_path = previous / factory.TASK_SESSION_BINDING_NAME
+        binding = factory.load_json(binding_path)
+        binding["bound_at"] = "2026-08-12T00:09:00+00:00"
+        factory.write_json(binding_path, binding)
+
+        with self.assertRaisesRegex(factory.FactoryError, "run 字段"):
+            factory.archived_rejected_run_attestation(
+                self.data["sample_id"], previous
+            )
+
+    def test_archived_technical_run_rejects_missing_session_binding(self) -> None:
+        previous = self.make_technical_failure_run()
+        (previous / factory.TASK_SESSION_BINDING_NAME).unlink()
+
+        with self.assertRaisesRegex(factory.FactoryError, "session rollout"):
+            factory.archived_rejected_run_attestation(
+                self.data["sample_id"], previous
+            )
 
     def test_hard_gate_does_not_downgrade_a_sealed_technical_failure(self) -> None:
         previous = self.make_technical_failure_run()
