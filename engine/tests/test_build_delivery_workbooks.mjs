@@ -35,6 +35,32 @@ function digest(value) {
   return crypto.createHash("sha256").update(value).digest("hex");
 }
 
+function batchCommandForFixture(focusedCommand, repeat, nonce) {
+  const goCommand = focusedCommand.replace(/^go test\s+/, "go test -json ");
+  const startFormat = `{"FactoryBoundary":"${nonce}","Iteration":%s,"Phase":"start"}\\n`;
+  const endFormat = `{"FactoryBoundary":"${nonce}","Iteration":%s,"Phase":"end","ReturnCode":%s}\\n`;
+  return "factory_status=0; factory_iteration=1; "
+    + `while [ "$factory_iteration" -le ${repeat} ]; do `
+    + `printf '${startFormat}' "$factory_iteration"; `
+    + `${goCommand}; factory_rc=$?; `
+    + `printf '${endFormat}' "$factory_iteration" "$factory_rc"; `
+    + "if [ \"$factory_rc\" -ne 0 ]; then factory_status=1; fi; "
+    + "factory_iteration=$((factory_iteration + 1)); "
+    + "done; exit \"$factory_status\"";
+}
+
+function batchRepresentativeForFixture(result, focusedCommand, repeat, nonce) {
+  const batchCommand = batchCommandForFixture(focusedCommand, repeat, nonce);
+  return {
+    ...result,
+    command: batchCommand,
+    batch_command: batchCommand,
+    batch_boundary_nonce: nonce,
+    batch_repeat: repeat,
+    args: ["docker", "run", "--rm", "golang:1.22.12", "sh", "-c", batchCommand],
+  };
+}
+
 async function fileDigest(target) {
   return digest(await fs.readFile(target));
 }
@@ -404,6 +430,73 @@ test("published accepted record fills the first data row of the blank 18-column 
 
     exportRecord.publication = publishedSummary;
     await writeJson(exportPath, exportRecord);
+
+    const directBefore = structuredClone(calibration.before[0].commands[0]);
+    const directAfter = structuredClone(verify.target[0]);
+    const persistRepresentativeEvidence = async () => {
+      await writeJson(path.join(state, "calibration.json"), calibration);
+      await writeJson(path.join(runDir, "verify.json"), verify);
+      const currentAudit = JSON.parse(await fs.readFile(path.join(runDir, "trajectory-audit.json"), "utf8"));
+      currentAudit.artifact_bindings.calibration_sha256 = await fileDigest(path.join(state, "calibration.json"));
+      currentAudit.artifact_bindings.verify_sha256 = await fileDigest(path.join(runDir, "verify.json"));
+      await writeJson(path.join(runDir, "trajectory-audit.json"), currentAudit);
+    };
+    const focusedCommand = manifest.reproduction.verify_cmds[0];
+    const beforeNonce = "a".repeat(64);
+    const afterNonce = "b".repeat(64);
+
+    await context.test("different valid batch nonces keep the same focused command identity", async () => {
+      calibration.before[0].commands[0] = batchRepresentativeForFixture(
+        directBefore, focusedCommand, manifest.reproduction.repeat, beforeNonce,
+      );
+      verify.target[0] = batchRepresentativeForFixture(
+        directAfter, focusedCommand, manifest.reproduction.repeat, afterNonce,
+      );
+      await persistRepresentativeEvidence();
+      const result = runInternalBuilder();
+      assert.equal(result.status, 0, result.stderr || result.stdout);
+    });
+
+    await context.test("strictly validated direct and batch records share focused command identity", async () => {
+      calibration.before[0].commands[0] = directBefore;
+      verify.target[0] = batchRepresentativeForFixture(
+        directAfter, focusedCommand, manifest.reproduction.repeat, afterNonce,
+      );
+      await persistRepresentativeEvidence();
+      const result = runInternalBuilder();
+      assert.equal(result.status, 0, result.stderr || result.stdout);
+    });
+
+    await context.test("different underlying focused command is rejected despite valid batch shape", async () => {
+      calibration.before[0].commands[0] = batchRepresentativeForFixture(
+        directBefore, focusedCommand, manifest.reproduction.repeat, beforeNonce,
+      );
+      verify.target[0] = batchRepresentativeForFixture(
+        directAfter,
+        "go test . -run '^TestDifferentTarget$' -count=1",
+        manifest.reproduction.repeat,
+        afterNonce,
+      );
+      await persistRepresentativeEvidence();
+      const result = runInternalBuilder();
+      assert.notEqual(result.status, 0);
+      assert.match(result.stderr, /批量包装未绑定 manifest focused 命令/);
+    });
+
+    await context.test("forged boundary nonce is rejected", async () => {
+      verify.target[0] = batchRepresentativeForFixture(
+        directAfter, focusedCommand, manifest.reproduction.repeat, afterNonce,
+      );
+      verify.target[0].batch_boundary_nonce = "c".repeat(64);
+      await persistRepresentativeEvidence();
+      const result = runInternalBuilder();
+      assert.notEqual(result.status, 0);
+      assert.match(result.stderr, /批量包装未绑定 manifest focused 命令和边界 nonce/);
+    });
+
+    calibration.before[0].commands[0] = directBefore;
+    verify.target[0] = directAfter;
+    await persistRepresentativeEvidence();
 
     const externalSamples = path.join(root, "external-sample-definitions");
     await fs.rename(path.join(root, "samples"), externalSamples);

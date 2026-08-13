@@ -1099,6 +1099,214 @@ function goldPatchCell(entry) {
   return `${entry.manifest.source.upstream_repo}/commit/${entry.manifest.source.fix_commit}`;
 }
 
+function parsePosixArgv(command, label) {
+  if (typeof command !== "string" || !command.trim()) {
+    throw new Error(`${label} 不是非空命令`);
+  }
+  const argv = [];
+  let word = "";
+  let wordStarted = false;
+  let quote = null;
+  for (let index = 0; index < command.length; index += 1) {
+    const character = command[index];
+    if (quote === "single") {
+      if (character === "'") quote = null;
+      else word += character;
+      continue;
+    }
+    if (quote === "double") {
+      if (character === '"') {
+        quote = null;
+      } else if (character === "\\") {
+        const escaped = command[index + 1];
+        if (escaped === undefined) throw new Error(`${label} 含未闭合转义`);
+        if (`$\`"\\\n`.includes(escaped)) {
+          if (escaped !== "\n") word += escaped;
+          index += 1;
+        } else {
+          word += character;
+        }
+      } else {
+        word += character;
+      }
+      continue;
+    }
+    if (/\s/u.test(character)) {
+      if (wordStarted) {
+        argv.push(word);
+        word = "";
+        wordStarted = false;
+      }
+    } else if (character === "'") {
+      quote = "single";
+      wordStarted = true;
+    } else if (character === '"') {
+      quote = "double";
+      wordStarted = true;
+    } else if (character === "\\") {
+      if (index + 1 >= command.length) throw new Error(`${label} 含未闭合转义`);
+      word += command[index + 1];
+      wordStarted = true;
+      index += 1;
+    } else {
+      word += character;
+      wordStarted = true;
+    }
+  }
+  if (quote !== null) throw new Error(`${label} 含未闭合引号`);
+  if (wordStarted) argv.push(word);
+  if (argv.length === 0) throw new Error(`${label} 解析后为空`);
+  return argv;
+}
+
+function shellQuote(word) {
+  if (/^[A-Za-z0-9_@%+=:,./-]+$/.test(word)) return word;
+  return `'${word.replaceAll("'", `'"'"'`)}'`;
+}
+
+function expectedBatchCommand(focusedCommand, repeat, nonce, sourcePath) {
+  const argv = parsePosixArgv(focusedCommand, `${sourcePath} 的 manifest focused 命令`);
+  if (argv[0] !== "go" || argv[1] !== "test") {
+    throw new Error(`${sourcePath} 的 manifest focused 命令不是直接 go test`);
+  }
+  let countSeen = false;
+  const rewritten = [];
+  for (let index = 0; index < argv.length; index += 1) {
+    const token = argv[index];
+    if (token === "-count" && index + 1 < argv.length) {
+      if (argv[index + 1] !== "1" || countSeen) {
+        throw new Error(`${sourcePath} 的 manifest focused 命令不满足 -count=1`);
+      }
+      rewritten.push("-count", "1");
+      countSeen = true;
+      index += 1;
+    } else if (token.startsWith("-count=")) {
+      if (token !== "-count=1" || countSeen) {
+        throw new Error(`${sourcePath} 的 manifest focused 命令不满足 -count=1`);
+      }
+      rewritten.push(token);
+      countSeen = true;
+    } else {
+      rewritten.push(token);
+    }
+  }
+  if (!countSeen) throw new Error(`${sourcePath} 的 manifest focused 命令缺少 -count=1`);
+  const jsonCount = rewritten.filter((token) => token === "-json").length;
+  if (jsonCount > 1) throw new Error(`${sourcePath} 的 manifest focused 命令重复声明 -json`);
+  if (jsonCount === 0) rewritten.splice(2, 0, "-json");
+  const goCommand = rewritten.map(shellQuote).join(" ");
+  const startFormat = `{"FactoryBoundary":"${nonce}","Iteration":%s,"Phase":"start"}\\n`;
+  const endFormat = `{"FactoryBoundary":"${nonce}","Iteration":%s,"Phase":"end","ReturnCode":%s}\\n`;
+  return "factory_status=0; factory_iteration=1; "
+    + `while [ "$factory_iteration" -le ${repeat} ]; do `
+    + `printf ${shellQuote(startFormat)} "$factory_iteration"; `
+    + `${goCommand}; factory_rc=$?; `
+    + `printf ${shellQuote(endFormat)} "$factory_iteration" "$factory_rc"; `
+    + "if [ \"$factory_rc\" -ne 0 ]; then factory_status=1; fi; "
+    + "factory_iteration=$((factory_iteration + 1)); "
+    + "done; exit \"$factory_status\"";
+}
+
+function expectedLegacyCountBatchCommand(focusedCommand, repeat, sourcePath) {
+  const argv = parsePosixArgv(focusedCommand, `${sourcePath} 的 manifest focused 命令`);
+  if (argv[0] !== "go" || argv[1] !== "test") {
+    throw new Error(`${sourcePath} 的 manifest focused 命令不是直接 go test`);
+  }
+  let countSeen = false;
+  const rewritten = [];
+  for (let index = 0; index < argv.length; index += 1) {
+    const token = argv[index];
+    if (token === "-count" && index + 1 < argv.length) {
+      if (argv[index + 1] !== "1" || countSeen) {
+        throw new Error(`${sourcePath} 的 manifest focused 命令不满足 -count=1`);
+      }
+      rewritten.push("-count", String(repeat));
+      countSeen = true;
+      index += 1;
+    } else if (token.startsWith("-count=")) {
+      if (token !== "-count=1" || countSeen) {
+        throw new Error(`${sourcePath} 的 manifest focused 命令不满足 -count=1`);
+      }
+      rewritten.push(`-count=${repeat}`);
+      countSeen = true;
+    } else {
+      rewritten.push(token);
+    }
+  }
+  if (!countSeen) throw new Error(`${sourcePath} 的 manifest focused 命令缺少 -count=1`);
+  const jsonCount = rewritten.filter((token) => token === "-json").length;
+  if (jsonCount > 1) throw new Error(`${sourcePath} 的 manifest focused 命令重复声明 -json`);
+  if (jsonCount === 0) rewritten.splice(2, 0, "-json");
+  return rewritten.map(shellQuote).join(" ");
+}
+
+function representativeCommandIdentity(entry, result, label) {
+  const focusedCommands = entry.manifest?.reproduction?.verify_cmds;
+  if (
+    !Array.isArray(focusedCommands)
+    || focusedCommands.length !== 1
+    || typeof focusedCommands[0] !== "string"
+  ) {
+    throw new Error(`${entry.sourcePath} 的 manifest focused 命令身份不唯一`);
+  }
+  const focusedCommand = focusedCommands[0];
+  const focusedArgv = parsePosixArgv(
+    focusedCommand,
+    `${entry.sourcePath} 的 manifest focused 命令`,
+  );
+  const hasBatchEvidence = [
+    "batch_command", "batch_boundary_nonce", "batch_repeat",
+  ].some((field) => Object.hasOwn(result ?? {}, field));
+  if (!hasBatchEvidence) {
+    const resultArgv = parsePosixArgv(result?.command, `${entry.sourcePath} 的 ${label} 命令`);
+    if (canonicalJson(resultArgv) !== canonicalJson(focusedArgv)) {
+      throw new Error(`${entry.sourcePath} 的 ${label} 代表记录未绑定 manifest focused 命令`);
+    }
+    return focusedArgv;
+  }
+
+  const repeat = entry.manifest?.reproduction?.repeat;
+  const nonce = result?.batch_boundary_nonce;
+  if (nonce === undefined && Number.isInteger(repeat) && result?.batch_repeat === repeat) {
+    const expected = expectedLegacyCountBatchCommand(focusedCommand, repeat, entry.sourcePath);
+    const args = result?.args;
+    if (result.command !== expected || result.batch_command !== expected) {
+      throw new Error(`${entry.sourcePath} 的 ${label} 历史批量命令未绑定 manifest focused 命令`);
+    }
+    if (
+      !Array.isArray(args)
+      || args[0] !== "docker"
+      || args[1] !== "run"
+      || canonicalJson(args.slice(-3)) !== canonicalJson(["sh", "-c", expected])
+    ) {
+      throw new Error(`${entry.sourcePath} 的 ${label} 历史 Docker argv 未绑定已签收批量命令`);
+    }
+    return focusedArgv;
+  }
+  if (
+    !Number.isInteger(repeat)
+    || result?.batch_repeat !== repeat
+    || typeof nonce !== "string"
+    || !SHA256.test(nonce)
+  ) {
+    throw new Error(`${entry.sourcePath} 的 ${label} 批量命令身份字段无效`);
+  }
+  const expected = expectedBatchCommand(focusedCommand, repeat, nonce, entry.sourcePath);
+  if (result.command !== expected || result.batch_command !== expected) {
+    throw new Error(`${entry.sourcePath} 的 ${label} 批量包装未绑定 manifest focused 命令和边界 nonce`);
+  }
+  const args = result.args;
+  if (
+    !Array.isArray(args)
+    || args[0] !== "docker"
+    || args[1] !== "run"
+    || canonicalJson(args.slice(-3)) !== canonicalJson(["sh", "-c", expected])
+  ) {
+    throw new Error(`${entry.sourcePath} 的 ${label} Docker argv 未绑定已签收批量命令`);
+  }
+  return focusedArgv;
+}
+
 function verifyResultCell(entry) {
   if (
     entry.calibration?.before_attempted !== 20
@@ -1131,7 +1339,9 @@ function verifyResultCell(entry) {
     }
     return output.endsWith("\n") ? output : `${output}\n`;
   };
-  if (before?.command !== after?.command) {
+  const beforeIdentity = representativeCommandIdentity(entry, before, "Before");
+  const afterIdentity = representativeCommandIdentity(entry, after, "After");
+  if (canonicalJson(beforeIdentity) !== canonicalJson(afterIdentity)) {
     throw new Error(`${entry.sourcePath} 的 Before/After 代表记录不是同一验证命令`);
   }
   return `Before:\n${commandOutput(before, "Before", false)}`
