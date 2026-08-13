@@ -36,7 +36,11 @@
 - CLI 调用前写 claim；技术失败封存当前 attempt，后续恢复走显式新 attempt。
 - claim 之前先做零模型请求的 Windows Codex 补丁 canary，并绑定 `apply_patch=freeform` 的模型
   元数据；失败属于环境问题，不消费题目的唯一调用。
+- Task Agent 必须使用实例专属 `CODEX_HOME`；`USERPROFILE`、`HOME`、`APPDATA` 和
+  `LOCALAPPDATA` 同步指向该隔离 profile，并关闭 Skills、Apps、插件、MCP 和项目规则继承。
 - 正式轨迹是 session JSONL 的逐字节副本。
+- 正式 rollout 若出现 `<skills_instructions>`、控制器 `CODEX_HOME` 或共享 session 路径，必须
+  fail closed；受污染轨迹只能保全为失败证据，不得审查、接受或复用。
 
 ## 验证与轨迹判断
 
