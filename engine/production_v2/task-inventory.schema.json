@@ -1,0 +1,84 @@
+{
+  "$schema": "https://json-schema.org/draft/2020-12/schema",
+  "title": "Windows 原生 Go v2 候选导入记录",
+  "type": "object",
+  "additionalProperties": false,
+  "required": ["repository", "base_commit", "fix_commit", "parent_count", "title", "task_type", "bug_category", "repeat", "evidence"],
+  "properties": {
+    "repository": {
+      "type": "string",
+      "pattern": "^https://github\\.com/[^/]+/[^/]+$"
+    },
+    "base_commit": {"type": "string", "pattern": "^[0-9a-f]{40}$"},
+    "fix_commit": {"type": "string", "pattern": "^[0-9a-f]{40}$"},
+    "parent_count": {"const": 1},
+    "title": {"type": "string", "minLength": 1},
+    "task_type": {"enum": ["bugfix", "diagnosis"]},
+    "bug_category": {"type": "string", "minLength": 1},
+    "repeat": {"const": 2},
+    "evidence": {
+      "type": "object",
+      "required": ["windows_compatibility", "authoring_policy"],
+      "properties": {
+        "windows_compatibility": {
+          "type": "object",
+          "required": ["kind", "target_os", "decision", "eligible", "evidence_sha256", "policy_sha256"],
+          "properties": {
+            "kind": {"const": "windows_candidate_decision"},
+            "target_os": {"const": "windows"},
+            "decision": {"const": "accepted"},
+            "eligible": {"const": true},
+            "evidence_sha256": {"type": "string", "pattern": "^[0-9a-f]{64}$"},
+            "policy_sha256": {"type": "string", "pattern": "^[0-9a-f]{64}$"}
+          }
+        },
+        "authoring_policy": {
+          "type": "object",
+          "additionalProperties": false,
+          "required": [
+            "schema_version",
+            "kind",
+            "target_os",
+            "decision",
+            "eligible",
+            "candidate",
+            "license_spdx",
+            "license_evidence_sha256",
+            "finding_codes",
+            "policy_sha256"
+          ],
+          "properties": {
+            "schema_version": {"const": 1},
+            "kind": {"const": "windows_offline_authoring_decision"},
+            "target_os": {"const": "windows"},
+            "decision": {"const": "accepted"},
+            "eligible": {"const": true},
+            "candidate": {
+              "type": "object",
+              "additionalProperties": false,
+              "required": ["repository", "base_commit", "fix_commit"],
+              "properties": {
+                "repository": {
+                  "type": "string",
+                  "pattern": "^https://github\\.com/[^/]+/[^/]+$"
+                },
+                "base_commit": {"type": "string", "pattern": "^[0-9a-f]{40}$"},
+                "fix_commit": {"type": "string", "pattern": "^[0-9a-f]{40}$"}
+              }
+            },
+            "license_spdx": {
+              "type": "string",
+              "pattern": "^[A-Za-z0-9][A-Za-z0-9.+-]{0,63}$"
+            },
+            "license_evidence_sha256": {
+              "type": "string",
+              "pattern": "^[0-9a-f]{64}$"
+            },
+            "finding_codes": {"const": []},
+            "policy_sha256": {"type": "string", "pattern": "^[0-9a-f]{64}$"}
+          }
+        }
+      }
+    }
+  }
+}

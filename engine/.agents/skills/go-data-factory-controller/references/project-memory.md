@@ -1,45 +1,54 @@
-# Go Harness 持久规则
+# Go Harness 控制器持久规则
 
-此文件只保存跨部署不变的规则。服务器地址、安装路径、发布远端、当前仓库、当前样本、租约、
-提交、会话和验证结果全部从部署配置与共享状态读取，不在这里维护副本。
+本文件只保存跨题稳定规则。当前仓库、提交、session、凭据、临时路径和某轮问题都由实例磁盘
+状态承载。
 
-## 固定角色
+## 两个实例状态
 
-- 主控制器负责选题、题面、轨迹语义审查和最终决定。
-- Task Agent 只解决一个冻结题面，一次新会话只发送一次提示词。
-- 脚本负责确定性事实与 fail-closed 门禁；用户不进入生产审批链。
+### running
 
-## 提交与测试
+- 当前 Harness 发布指纹冻结；题目候选工作区按任务正常变化。
+- heartbeat 读取 mode/status 后做一次 wake。无 attention 就结束；有 attention 才加载轨迹
+  Skill、做一次语义决定、再 wake/status 后结束。
+- 流程问题只记录证据。要维护时执行 `stop` 让当前题自然收尾；active workflow 清空后形成
+  run summary，再执行 `finish-run`。drain 只是 running 的收尾请求。
 
-- C 是公开真实修复提交，D 是 C 的唯一第一父提交；任务基线是精确 D，金标是精确 C。
-- 保留 D 的全部原有测试。只隐藏 C 新增或修改的测试差分，在校准和候选验收的独立副本中注入。
-- 必须记录真实的 D+隐藏测试红 20/20、C+同一测试绿 20/20、候选+同一测试绿 20/20，以及单元、集成和完整回归结果。
-- 20 次目标测试在同一验证副本中执行，不为每一次重新 clone 或重新构建；命令必须禁用 Go 测试缓存并保留原始终端结果。
+### maintenance
 
-## 任务会话与轨迹
+- 首次安装或上一轮总结完成后进入。
+- 先读 run summary，再做针对性代码修改、测试和 Skill/Memory 同步。
+- 已部署实例用 maintenance-only 更新脚本替换应用文件，assignment、state、题目和交付保持原位。
+- 完整验证后执行 `begin-run` 冻结新版本并结束；下一次 heartbeat 才推进题目。
 
-- 题面是约 300 字的自然中文行为说明，充分描述症状、语义、边界和非回归范围，不透露 Git 历史、测试、文件、符号、根因、解法、模型、控制流程或交付信息。
-- 每个 run 只有一次 `codex exec`、一个新 thread、一个 turn 和一个真实 `event_msg.user_message`；该消息必须与冻结题面逐字一致。
-- rollout 中的 developer instructions、skills、permissions、`environment_context`、world state 和同一题面的多种日志表示属于 CLI 组装上下文，不是追加提示。门禁只把 `event_msg.user_message` 计为真实题面事件。
-- 正式轨迹必须是该 session 在 `CODEX_HOME/sessions` 中原始 rollout 的逐字节副本；不得删减、翻译、筛选、重排或自行组装。
+运行与维护不会在一个回合混合。`status` 始终只读；真正推进任务的命令只在 running 使用。
 
-## 五路并行
+## 生产拓扑
 
-- 单机部署使用一个共享 state/catalog/queue/限流/交付根和五个 slot 专属 runs/workspace/temp 根。
-- 一个控制会话固定使用一个 slot。仓库是共享调度的最小单位；原子 campaign 租约保证五个会话不能同时处理同一仓库。
-- 当前仓库中的所有冻结候选必须逐一变成 accepted、rejected 或 excluded，才能把该 campaign 标为 exhausted；另一个会话之后才可复用调度容量。
-- 模型请求遵守共享 Relay 节流，不以后台重试刷请求。仓库研究、测试和语义工作可以并行。
-- 多服务器不能共享本地 SQLite；扩展前必须把租约/队列迁移到集中式数据库，并把证据放到具备原子语义的共享存储。
+- 预先冻结 1000 个 Windows 可运行的真实候选，按完整仓库静态分给四套独立实例。
+- 四套实例分别维护 config、assignment、state、source、work、cache、temp、delivery 和 lifecycle，
+  各自消费完整冻结 assignment；所有题目进入终态后才如实报告耗尽。
+- 每个实例自己的 heartbeat 只唤醒本实例，没有跨实例调度路径。
+
+## 题目和一次 CLI
+
+- C 是公开真实修复提交，D 是 C 的唯一父提交；保留 D 原测试，仅隐藏 C 的测试差分。
+- 题面只描述行为与边界。每个 run 一条题面、一次 CLI、一个新 session、一个 turn。
+- CLI 调用前写 claim；技术失败封存当前 attempt，后续恢复走显式新 attempt。
+- claim 之前先做零模型请求的 Windows Codex 补丁 canary，并绑定 `apply_patch=freeform` 的模型
+  元数据；失败属于环境问题，不消费题目的唯一调用。
+- 正式轨迹是 session JSONL 的逐字节副本。
+
+## 验证与轨迹判断
+
+- 目标、单元、存在的集成入口和回归命令都实际使用 `go test -json -count=2`；并发题按需加
+  `-race`，重复次数仍为 2。
+- 脚本提供原始轨迹身份、哈希、唯一调用事实和客观事件摘要；保护路径与候选测试由独立验证
+  阶段确认。
+- 控制器在 attention 中分别给工具调用效率和思考效率打 1–5 分。两项均为 4 或 5 才可
+  accept；必要探索、合理失败和少量回看按任务上下文判断，不按次数机械扣分。
 
 ## 发布与交付
 
-- 每个接受样本创建一个新的空历史远端分支，名称严格为 `{task_type}_{library}_{sequence:03d}`；已有分支不可覆盖、追加、删除后复用或强推改写。
-- 公共树只含正常项目源码、批准的测试、构建文件、许可证和普通文档；不得含模型、Agent、提示、轨迹、控制器、自动化生产、金标、内部路径或生成工具身份痕迹。
-- 正式交付目录由五个 slot 共享，只允许一份精确 18 字段工作簿及其引用的接受样本原始轨迹。字段定义和生成来源以 `go-task-acceptance/references/acceptance-and-delivery.md` 为准。
-- `gold_patch` 是上游完整 C commit URL；`gold_root_cause` 用一段自然语言包含文件、符号和失效机制；`verify_cmds` 可从公开分支独立复验目标与回归；`verify_result` 只取真实终端输出。
-- 正式 export、远端回拉和交付哈希全部通过后才是 `accepted`，随后才能清理本地题目代码与构建产物。
-
-## 凭据与更新
-
-- Relay key、SSH 私钥和 token 永不写入仓库、memory、配置、题面、轨迹控制文件或交付目录。
-- 只在出现新的、跨任务稳定且已经验证的用户决策时更新本文件；运行事实继续留在共享数据库和签收中。
+- 接受样本创建 `{task_type}_{library}_{sequence:03d}` 新分支并远端回读。
+- 每套实例维护自己的十八字段工作簿和原始轨迹；需要总表时在四套终态后只读汇总。
+- 发布与交付收据完整后，worker 清理当前题源码副本和构建临时内容，保留正式产出与紧凑收据。

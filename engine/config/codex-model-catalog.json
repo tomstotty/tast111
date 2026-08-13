@@ -1,0 +1,41 @@
+{
+  "models": [
+    {
+      "slug": "model_hub/glm-52-coding",
+      "display_name": "GLM 5.2 Coding",
+      "description": "Coding model used through the configured Responses provider.",
+      "default_reasoning_level": "medium",
+      "supported_reasoning_levels": [
+        {
+          "effort": "medium",
+          "description": "Default reasoning level"
+        }
+      ],
+      "shell_type": "shell_command",
+      "visibility": "hide",
+      "supported_in_api": true,
+      "priority": 1,
+      "default_reasoning_summary": "none",
+      "support_verbosity": false,
+      "default_verbosity": "medium",
+      "apply_patch_tool_type": "freeform",
+      "web_search_tool_type": "text",
+      "truncation_policy": {
+        "mode": "tokens",
+        "limit": 10000
+      },
+      "supports_parallel_tool_calls": false,
+      "supports_image_detail_original": false,
+      "context_window": 200000,
+      "max_context_window": 200000,
+      "effective_context_window_percent": 95,
+      "experimental_supported_tools": [],
+      "input_modalities": [
+        "text"
+      ],
+      "supports_search_tool": false,
+      "use_responses_lite": false,
+      "base_instructions": "Work only in the current Windows repository and complete the requested change. Inspect the relevant code, edit only the necessary project files, and run relevant verification. The shell is Windows PowerShell. For manual file edits, call the apply_patch tool directly; do not invoke it through the shell and do not create Python, Go, PowerShell, or other temporary file-editing scripts."
+    }
+  ]
+}

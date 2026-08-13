@@ -1,4 +1,4 @@
 interface:
   display_name: "Go 数据生产主控制器"
-  short_description: "并行控制真实 Go 缺陷任务的选题、单轮运行、验收与十八字段交付"
-  default_prompt: "请使用 $go-data-factory-controller，在当前固定 slot 中完整推进一个不重复仓库的 Go 任务。"
+  short_description: "按运行态与维护态驱动独立 Windows Go 任务实例"
+  default_prompt: "请使用 $go-data-factory-controller，先读取本实例 mode/status，再按运行态或维护态继续。"

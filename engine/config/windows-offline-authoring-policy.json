@@ -1,0 +1,60 @@
+{
+  "schema_version": 1,
+  "kind": "windows_offline_authoring_policy",
+  "target_os": "windows",
+  "excluded_repository_owners": [
+    "charmbracelet"
+  ],
+  "excluded_repositories": [
+    "https://github.com/shopspring/decimal",
+    "https://github.com/spf13/cobra",
+    "https://github.com/go-gorm/gorm",
+    "https://github.com/jesseduffield/lazygit",
+    "https://github.com/usememos/memos",
+    "https://github.com/syncthing/syncthing",
+    "https://github.com/dgrijalva/jwt-go",
+    "https://github.com/golang/protobuf",
+    "https://github.com/stretchr/testify",
+    "https://github.com/sirupsen/logrus",
+    "https://github.com/iyear/tdl",
+    "https://github.com/hashicorp/go-multierror"
+  ],
+  "excluded_commits": [
+    {
+      "repository": "https://github.com/shopspring/decimal",
+      "commit": "400829b4bf08b784ab60ce5598c3fafb3ce36e35"
+    },
+    {
+      "repository": "https://github.com/spf13/cobra",
+      "commit": "f2878bab8c96afd6e36968af96343b35dbb82a82"
+    },
+    {
+      "repository": "https://github.com/spf13/cobra",
+      "commit": "5f9c40898e795a9fb0fd5ca83b6e05c3720523d1"
+    },
+    {
+      "repository": "https://github.com/spf13/cobra",
+      "commit": "680936a2200be363c61feda8cd29287f0726a48c"
+    },
+    {
+      "repository": "https://github.com/spf13/cobra",
+      "commit": "4ba5566f5704a9c0d205e1ef3efc4896156d33fa"
+    },
+    {
+      "repository": "https://github.com/iyear/tdl",
+      "commit": "b40922b52c43ee663ea4e024c4c7d7a4d970644c"
+    },
+    {
+      "repository": "https://github.com/hashicorp/go-multierror",
+      "commit": "8c185579adb99b4ac3d8f935131793db89e23d2b"
+    }
+  ],
+  "approved_license_spdx": [
+    "Apache-2.0",
+    "BSD-2-Clause",
+    "BSD-3-Clause",
+    "ISC",
+    "MIT",
+    "MPL-2.0"
+  ]
+}

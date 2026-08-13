@@ -1,0 +1,15 @@
+{
+  "schema_version": 2,
+  "profile": "native-windows",
+  "platform": "windows",
+  "testing": {
+    "repeat": 2
+  },
+  "isolation": {
+    "mode": "filesystem-copy"
+  },
+  "inventory": {
+    "capacity": 1000,
+    "controller_count": 4
+  }
+}

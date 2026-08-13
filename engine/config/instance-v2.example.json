@@ -1,0 +1,33 @@
+{
+  "schema_version": 2,
+  "instance_id": "go-harness-01",
+  "platform": "windows-native",
+  "paths": {
+    "assignment_root": "assignment",
+    "state_root": "state",
+    "source_root": "source",
+    "work_root": "work",
+    "cache_root": "cache",
+    "temp_root": "temp",
+    "delivery_root": "delivery"
+  },
+  "files": {
+    "factory": "app\\factory_v2.py",
+    "policy": "app\\config\\production-v2.json",
+    "windows_candidate_policy": "app\\config\\windows-candidate-policy.json",
+    "assignments": "assignment\\assigned-tasks.json",
+    "assignments_sha256": "0000000000000000000000000000000000000000000000000000000000000000",
+    "delivery_template": "config\\delivery-template.xlsx",
+    "delivery_builder": "app\\tools\\build_delivery_workbooks_v2.mjs"
+  },
+  "publication": {
+    "remote": "git@github.com:OWNER/Go_task.git"
+  },
+  "credentials": {
+    "cli_environment_variable": "SUPER_RELAY_KEY"
+  },
+  "runtime": {
+    "node_executable": "node",
+    "artifact_tool_node_modules": "C:\\path\\to\\node_modules"
+  }
+}

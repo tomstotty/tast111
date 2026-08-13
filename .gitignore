@@ -1,35 +1,27 @@
-# Runtime state is always outside the source checkout.
-/factory-controller/
-/Go_task/
+# 独立实例与本机运行数据
+/instances/
 /runtime/
 /state/
 /runs/
 /sources/
 /workspaces/
 /temp/
-/retired/
 /delivery/
 
-# Engine-local production state and task material.
+# Engine 本地题目和维护中转
 /engine/.factory/
-/engine/runs/
-/engine/sources/
 /engine/samples/
 /engine/candidates/
-/engine/deliverables/
-/engine/campaigns/
-/engine/reports/
-/engine/fixtures/source-repos/chunk-tail/
-/engine/fixtures/source-repos/error-wrap/
+/engine/_controller_tmp/
+/engine/.tmp-*/
+/engine/tmp-*
+/engine/tmp_*.py
 
-# Credentials, local deployment overlays, sessions and raw evidence.
+# 凭据、会话、数据库和证据日志
 .env
 .env.*
 *.env
 !*.env.example
-tools.env
-/deployment.json
-/deployment.*.json
 .codex/
 .codex-tmp/
 *.jsonl
@@ -38,21 +30,19 @@ tools.env
 *.sqlite3-*
 *.db
 *.db-*
-*.log
 
-# Generated workbooks: only the canonical blank template is versioned.
+# 生产工作簿只存在于各实例交付目录；源码仓库仅保留空白模板
 *.xlsx
 !templates/Goleta-Go 专项数据生产.xlsx
-~$*.xlsx
 
-# Language and editor caches.
+# 构建与编辑器缓存
 __pycache__/
 .pytest_cache/
 *.py[cod]
 node_modules/
 *.tmp
+*.log
 *.bak
-*.swp
 .DS_Store
 Thumbs.db
 .idea/

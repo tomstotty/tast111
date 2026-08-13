@@ -1,0 +1,25 @@
+{
+  "schema_version": 1,
+  "target_os": "windows",
+  "target_tags": ["windows", "amd64", "gc"],
+  "fail_closed": true,
+  "forbidden": {
+    "file_suffixes": ["_linux.go"],
+    "required_tools": ["bash", "sh", "docker", "docker-compose", "podman"],
+    "linux_imports": ["golang.org/x/sys/unix"],
+    "linux_syscall_prefixes": [
+      "unix.",
+      "syscall.epoll",
+      "syscall.inotify",
+      "syscall.sys_epoll",
+      "syscall.sys_inotify"
+    ],
+    "required_cgo": true
+  },
+  "windows_test": {
+    "command_prefix": ["go", "test"],
+    "required_count": 2,
+    "required_returncode": 0,
+    "reject_timeout": true
+  }
+}

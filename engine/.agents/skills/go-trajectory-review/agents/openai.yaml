@@ -1,4 +1,4 @@
 interface:
   display_name: "Go 轨迹语义审查"
-  short_description: "依据原始轨迹与验证证据判定单次 Go 修复是否达到高质量标准"
-  default_prompt: "请使用 $go-trajectory-review，审查这次单轮 Go 任务轨迹并给出证据绑定结论。"
+  short_description: "基于 attention 务实审查单次轨迹并作一次语义决定"
+  default_prompt: "请使用 $go-trajectory-review，审查 attention 绑定的原始轨迹与验证证据并作一次决定。"

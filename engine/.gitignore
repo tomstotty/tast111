@@ -1,12 +1,9 @@
-# Go 数据工厂运行状态与生产产物（均可由源码和 manifest 重建）
-/.factory/
-/runs/
-/campaigns/
-/reports/
-/deliverables/
-
-# 本地下载的上游源码与恢复后的 fixture 工作仓库由各目录内的 .gitignore 管理
-# sources/.gitignore 与 fixtures/source-repos/.gitignore 本身仍需纳入版本控制
+# 本地实例和一次性维护材料
+/instances/
+/_controller_tmp/
+/.tmp-*/
+/tmp-*
+/tmp_*.py
 
 # Python 测试与解释器缓存
 __pycache__/
