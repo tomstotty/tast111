@@ -202,6 +202,28 @@ try {
     if ([string]::IsNullOrWhiteSpace([string]$config.publication.remote)) {
         throw 'publication.remote cannot be empty'
     }
+    $cliProfileRoot = Resolve-InstancePath -Root $root -Relative 'cli-profile' -Field 'cli_profile_root'
+    $codexHome = Resolve-InstancePath -Root $root -Relative 'cli-profile\.codex' -Field 'codex_home'
+    $codexConfig = Join-Path $codexHome 'config.toml'
+    $codexConfigText = if ([System.IO.File]::Exists($codexConfig)) { Get-Content -LiteralPath $codexConfig -Raw -Encoding UTF8 } else { '' }
+    $requiredIsolationLines = @(
+        'include_apps_instructions = false',
+        'include_collaboration_mode_instructions = false',
+        '[skills]',
+        'include_instructions = false',
+        '[skills.bundled]',
+        '[orchestrator.skills]',
+        '[orchestrator.mcp]',
+        'enabled = false'
+    )
+    $profileIsolationValid = (
+        [System.IO.Directory]::Exists($cliProfileRoot) -and
+        [System.IO.Directory]::Exists($codexHome) -and
+        [System.IO.File]::Exists($codexConfig) -and
+        (@($requiredIsolationLines | Where-Object { -not $codexConfigText.Contains($_) }).Count -eq 0) -and
+        -not [System.IO.Directory]::Exists((Join-Path $codexHome 'skills')) -and
+        -not [System.IO.Directory]::Exists((Join-Path $cliProfileRoot '.agents'))
+    )
 
     $artifactModules = Resolve-RuntimeDirectory -Root $root -Value ([string]$config.runtime.artifact_tool_node_modules) -Field 'runtime.artifact_tool_node_modules'
     $artifactEntry = Get-ArtifactEntry -NodeModules $artifactModules
@@ -272,7 +294,7 @@ try {
     }
 
     $doctor = [ordered]@{
-        ok = ($allToolsPresent -and $credentialPresent -and $assignmentShaValid -and $assignmentValid -and $artifactResolvable -and $lifecycleIntegrity -and $modelCatalogValid)
+        ok = ($allToolsPresent -and $credentialPresent -and $assignmentShaValid -and $assignmentValid -and $artifactResolvable -and $lifecycleIntegrity -and $modelCatalogValid -and $profileIsolationValid)
         instance_id = [string]$config.instance_id
         platform = 'windows-native'
         tools = $toolStatus
@@ -288,10 +310,11 @@ try {
             artifact_tool_resolvable = $artifactResolvable
             lifecycle_integrity = $lifecycleIntegrity
             codex_model_catalog = $modelCatalogValid
+            codex_profile_isolation = $profileIsolationValid
         }
         paths = [ordered]@{
             independent = $true
-            count = 7
+            count = 8
         }
     }
 
@@ -307,7 +330,38 @@ try {
         throw "python is required for Action $Action"
     }
 
-    # Cache, temp, and control state stay in this instance. HOME/USERPROFILE remain unchanged.
+    # Cache, temp, control state and the Codex CLI profile stay in this instance.
+    # The Task Agent must never inherit the desktop Codex profile, sessions or Skills.
+    if (-not $profileIsolationValid) {
+        throw 'Isolated Codex CLI profile is incomplete'
+    }
+    foreach ($forbidden in @((Join-Path $codexHome 'skills'), (Join-Path $cliProfileRoot '.agents'))) {
+        if ([System.IO.Directory]::Exists($forbidden) -or [System.IO.File]::Exists($forbidden)) {
+            throw "Isolated Codex CLI profile must not contain Skills: $forbidden"
+        }
+    }
+    $controllerCodexHome = if (-not [string]::IsNullOrWhiteSpace($env:CODEX_HOME)) {
+        [System.IO.Path]::GetFullPath($env:CODEX_HOME)
+    } elseif (-not [string]::IsNullOrWhiteSpace($env:USERPROFILE)) {
+        Join-Path ([System.IO.Path]::GetFullPath($env:USERPROFILE)) '.codex'
+    } else {
+        $null
+    }
+    if ($null -ne $controllerCodexHome -and -not $controllerCodexHome.Equals($codexHome, [System.StringComparison]::OrdinalIgnoreCase)) {
+        $env:GO_FACTORY_CONTROLLER_CODEX_HOME = $controllerCodexHome
+    } else {
+        Remove-Item Env:GO_FACTORY_CONTROLLER_CODEX_HOME -ErrorAction SilentlyContinue
+    }
+    $env:CODEX_HOME = $codexHome
+    $env:USERPROFILE = $cliProfileRoot
+    $env:HOME = $cliProfileRoot
+    $env:HOMEDRIVE = [System.IO.Path]::GetPathRoot($cliProfileRoot).TrimEnd('\')
+    $env:HOMEPATH = $cliProfileRoot.Substring($env:HOMEDRIVE.Length)
+    $env:APPDATA = Join-Path $cliProfileRoot 'AppData\Roaming'
+    $env:LOCALAPPDATA = Join-Path $cliProfileRoot 'AppData\Local'
+    foreach ($profileDirectory in @($env:APPDATA, $env:LOCALAPPDATA, (Join-Path $codexHome 'sessions'))) {
+        [System.IO.Directory]::CreateDirectory($profileDirectory) | Out-Null
+    }
     $env:GO_FACTORY_INSTANCE_ROOT = $root
     $env:GO_FACTORY_INSTANCE_CONFIG = $configPath
     $env:GO_FACTORY_ASSIGNMENT_ROOT = [string]$resolvedPaths.assignment_root

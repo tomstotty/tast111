@@ -52,6 +52,7 @@ worker 完成全部确定性阶段。控制器被 heartbeat 唤醒后先读 mode
 - 解题工作区来自 D，保留 D 全部原测试；C 的测试差分在独立校准和候选验证中注入。
 - 同一实例复用仓库 bare mirror；出题预筛后先执行唯一 CLI，真实 D/C 两次校准仍在候选检查前完成。
 - 提示词发送前本地验证正确的 Codex CLI、模型工具元数据和原生补丁入口，环境失败不消费调用。
+- 每个实例使用独立的 `cli-profile/.codex`；Task Agent 不继承桌面 Codex 的 session、Skills、插件、MCP 或项目配置。solver 只从该目录采集原始 rollout，并对 Skills/共享 profile 泄漏 fail closed。
 - 每条目标、单元、存在的集成入口和回归命令真实运行 2 次；交付写真实日志结果。
 - 接受样本创建新分支、远端回读，并把十八字段工作簿和原始 session JSONL 写入本实例交付目录。
 

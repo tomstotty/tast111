@@ -1,8 +1,8 @@
 """Windows 原生、一次性 Codex CLI 执行器。
 
-模块只负责把一份已经冻结的题面交给 Codex CLI 一次，并绑定 CLI 自己写入
-``%USERPROFILE%/.codex/sessions`` 的原始会话文件。它不调用 shell、WSL、Docker
-或数据库，也不包含任何重试入口。
+模块只负责把一份已经冻结的题面交给 Codex CLI 一次，并绑定 CLI 写入实例专属
+``CODEX_HOME/sessions`` 的原始会话文件。它不调用 shell、WSL、Docker 或数据库，
+也不包含任何重试入口；共享用户 profile、Skills 和 sessions 会 fail closed。
 """
 
 from __future__ import annotations
@@ -23,11 +23,35 @@ from typing import Any, Mapping, Sequence
 FIXED_CODEX_ARGUMENTS = (
     "exec",
     "--json",
+    "--strict-config",
+    "--ignore-rules",
     "--skip-git-repo-check",
     "--sandbox",
     "danger-full-access",
     "--config",
     "model_provider=super_relay",
+    "--config",
+    "skills.include_instructions=false",
+    "--config",
+    "include_apps_instructions=false",
+    "--config",
+    "include_collaboration_mode_instructions=false",
+    "--config",
+    "skills.bundled.enabled=false",
+    "--config",
+    "orchestrator.skills.enabled=false",
+    "--config",
+    "orchestrator.mcp.enabled=false",
+    "--disable",
+    "plugins",
+    "--disable",
+    "apps",
+    "--disable",
+    "remote_plugin",
+    "--disable",
+    "skill_search",
+    "--disable",
+    "skill_mcp_dependency_install",
     "--model",
     "model_hub/glm-52-coding",
 )
@@ -538,10 +562,31 @@ def _find_session_rollout(sessions_root: Path, session_id: str) -> Path:
 
 
 def _default_sessions_root(environment: Mapping[str, str]) -> Path:
-    profile = environment.get("USERPROFILE")
-    if not profile:
-        raise SolverError("缺少 USERPROFILE，无法定位 Codex sessions")
-    return Path(profile) / ".codex" / "sessions"
+    codex_home = environment.get("CODEX_HOME")
+    if not codex_home:
+        raise SolverError("缺少独立 CODEX_HOME，无法定位 Codex sessions")
+    return Path(codex_home) / "sessions"
+
+
+def _contains_path(raw: bytes, path: Path) -> bool:
+    text = raw.decode("utf-8", errors="replace").casefold()
+    value = str(path.resolve()).casefold()
+    return value in text or value.replace("\\", "/") in text
+
+
+def _validate_profile_isolation(
+    trajectory: bytes,
+    *,
+    codex_home: Path,
+    forbidden_codex_homes: Sequence[Path],
+) -> None:
+    """Reject a rollout assembled from the controller's profile or Skills."""
+
+    if b"<skills_instructions>" in trajectory.lower():
+        raise SolverError("Codex trajectory 注入了 Skills；CLI profile 未实现严格隔离")
+    for forbidden in forbidden_codex_homes:
+        if forbidden != codex_home and _contains_path(trajectory, forbidden):
+            raise SolverError("Codex trajectory 泄漏了控制器 CODEX_HOME 路径")
 
 
 def _subprocess_bytes(value: bytes | str | None) -> bytes:
@@ -710,6 +755,7 @@ class WindowsCodexSolver:
     def __init__(
         self,
         *,
+        codex_home: Path | str,
         launcher: CodexLauncher | None = None,
         model_catalog_path: Path | str = DEFAULT_MODEL_CATALOG_PATH,
         sessions_root: Path | str | None = None,
@@ -720,8 +766,51 @@ class WindowsCodexSolver:
         if timeout_seconds < 1:
             raise SolverError("timeout_seconds 必须是正整数")
         source_environment = dict(os.environ if environment is None else environment)
+        isolated_home = Path(codex_home).resolve()
+        if not isolated_home.is_dir() or _is_link_or_reparse(isolated_home):
+            raise SolverError("Codex CLI 的独立 CODEX_HOME 必须是普通目录")
+        profile_root = isolated_home.parent
+        if isolated_home.name.casefold() != ".codex":
+            raise SolverError("独立 CODEX_HOME 必须是实例 cli-profile 下的 .codex 目录")
+        config_path = isolated_home / "config.toml"
+        if not config_path.is_file():
+            raise SolverError("独立 CODEX_HOME 缺少最小 config.toml")
+        try:
+            config_text = config_path.read_text(encoding="utf-8")
+        except OSError as exc:
+            raise SolverError("独立 CODEX_HOME 的 config.toml 不可读") from exc
+        required_config = {
+            "include_apps_instructions = false",
+            "include_collaboration_mode_instructions = false",
+            "[skills]",
+            "include_instructions = false",
+            "[skills.bundled]",
+            "[orchestrator.skills]",
+            "[orchestrator.mcp]",
+            "enabled = false",
+        }
+        if not required_config.issubset(set(config_text.splitlines())):
+            raise SolverError("独立 CODEX_HOME 未关闭 Skills/Apps/协作上下文注入")
+        forbidden_codex_homes: list[Path] = []
+        inherited_codex_home = source_environment.get("CODEX_HOME")
+        if inherited_codex_home:
+            candidate = Path(inherited_codex_home).resolve()
+            if candidate != isolated_home:
+                forbidden_codex_homes.append(candidate)
+        inherited_profile = source_environment.get("USERPROFILE")
+        if inherited_profile:
+            candidate = (Path(inherited_profile).resolve() / ".codex").resolve()
+            if candidate != isolated_home:
+                forbidden_codex_homes.append(candidate)
+        controller_codex_home = source_environment.get(
+            "GO_FACTORY_CONTROLLER_CODEX_HOME"
+        )
+        if controller_codex_home:
+            candidate = Path(controller_codex_home).resolve()
+            if candidate != isolated_home:
+                forbidden_codex_homes.append(candidate)
         allowed_names = {
-            "PATH", "PATHEXT", "SYSTEMROOT", "WINDIR", "USERPROFILE",
+            "PATH", "PATHEXT", "SYSTEMROOT", "WINDIR",
             "HOMEDRIVE", "HOMEPATH", "HOME", "TEMP", "TMP", "TMPDIR",
             "APPDATA", "LOCALAPPDATA", "LANG", "LC_ALL", "TZ",
             "GOCACHE", "GOMODCACHE", "GOPATH", "GOTOOLCHAIN",
@@ -739,9 +828,32 @@ class WindowsCodexSolver:
         self.environment["PATHEXT"] = _normalize_pathext(
             self.environment.get("PATHEXT")
         )
+        appdata = profile_root / "AppData" / "Roaming"
+        localappdata = profile_root / "AppData" / "Local"
+        for directory in (appdata, localappdata, isolated_home / "sessions"):
+            directory.mkdir(parents=True, exist_ok=True)
+        self.environment.update({
+            "CODEX_HOME": str(isolated_home),
+            "USERPROFILE": str(profile_root),
+            "HOME": str(profile_root),
+            "APPDATA": str(appdata),
+            "LOCALAPPDATA": str(localappdata),
+        })
+        drive, tail = os.path.splitdrive(str(profile_root))
+        if drive:
+            self.environment["HOMEDRIVE"] = drive
+            self.environment["HOMEPATH"] = tail or "\\"
         self.launcher = launcher
         self.model_catalog_path = Path(model_catalog_path)
-        self.sessions_root = Path(sessions_root) if sessions_root is not None else None
+        expected_sessions = (isolated_home / "sessions").resolve()
+        configured_sessions = (
+            Path(sessions_root).resolve() if sessions_root is not None else expected_sessions
+        )
+        if configured_sessions != expected_sessions:
+            raise SolverError("sessions_root 必须严格位于独立 CODEX_HOME/sessions")
+        self.codex_home = isolated_home
+        self.forbidden_codex_homes = tuple(dict.fromkeys(forbidden_codex_homes))
+        self.sessions_root = configured_sessions
         self.timeout_seconds = timeout_seconds
 
     def execute_once(
@@ -825,6 +937,12 @@ class WindowsCodexSolver:
             "shell": False,
             "stdin": "closed",
             "retry_count": 0,
+            "profile_isolation": {
+                "codex_home": str(self.codex_home),
+                "sessions_root": str(self.sessions_root),
+                "shared_profile_forbidden": True,
+                "skills_injection_forbidden": True,
+            },
         }
         request_bytes = _json_bytes(request)
         _exclusive_write(paths["request"], request_bytes)
@@ -887,6 +1005,11 @@ class WindowsCodexSolver:
             sessions_root = self.sessions_root or _default_sessions_root(self.environment)
             source_rollout = _find_session_rollout(sessions_root, session_id)
             trajectory_bytes = source_rollout.read_bytes()
+            _validate_profile_isolation(
+                trajectory_bytes,
+                codex_home=self.codex_home,
+                forbidden_codex_homes=self.forbidden_codex_homes,
+            )
             rollout_messages = _rollout_identity(trajectory_bytes, session_id)
             rollout_prompt_count = len(rollout_messages)
             if rollout_messages[0] != prompt.text:
@@ -970,6 +1093,7 @@ class WindowsCodexSolver:
 
 def execute_codex_once(
     *,
+    codex_home: Path | str,
     workspace: Path | str,
     prompt_path: Path | str,
     run_dir: Path | str,
@@ -984,6 +1108,7 @@ def execute_codex_once(
     """函数式入口；每次调用仍由 ``run_dir`` 的永久 claim 限制为一次。"""
 
     return WindowsCodexSolver(
+        codex_home=codex_home,
         launcher=launcher,
         model_catalog_path=model_catalog_path,
         sessions_root=sessions_root,

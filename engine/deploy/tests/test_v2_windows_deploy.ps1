@@ -219,6 +219,22 @@ try {
         Assert-True (Test-Path -LiteralPath (Join-Path $instance 'app\tools\build_delivery_workbooks_v2.mjs') -PathType Leaf) 'missing v2 workbook builder'
         Assert-True (Test-Path -LiteralPath (Join-Path $instance 'app\config\windows-offline-authoring-policy.json') -PathType Leaf) 'missing offline authoring policy'
         Assert-True (Test-Path -LiteralPath (Join-Path $instance 'app\config\codex-model-catalog.json') -PathType Leaf) 'missing Codex model catalog'
+        $isolatedCodexHome = Join-Path $instance 'cli-profile\.codex'
+        Assert-True (Test-Path -LiteralPath $isolatedCodexHome -PathType Container) 'missing isolated Codex home'
+        Assert-True (Test-Path -LiteralPath (Join-Path $isolatedCodexHome 'sessions') -PathType Container) 'missing isolated Codex sessions'
+        Assert-True (Test-Path -LiteralPath (Join-Path $isolatedCodexHome 'config.toml') -PathType Leaf) 'missing minimal Codex config'
+        Assert-True (-not (Test-Path -LiteralPath (Join-Path $isolatedCodexHome 'skills'))) 'isolated Codex home inherited Skills'
+        $isolatedCodexConfig = Get-Content -LiteralPath (Join-Path $isolatedCodexHome 'config.toml') -Raw -Encoding UTF8
+        foreach ($requiredIsolation in @(
+            'include_instructions = false',
+            'include_apps_instructions = false',
+            'include_collaboration_mode_instructions = false',
+            '[skills.bundled]',
+            '[orchestrator.skills]',
+            '[orchestrator.mcp]'
+        )) {
+            Assert-True ($isolatedCodexConfig.Contains($requiredIsolation)) ("missing Codex isolation config: $requiredIsolation")
+        }
         foreach ($skill in @('go-data-factory-controller', 'go-repository-task-author', 'go-trajectory-review', 'go-task-acceptance')) {
             Assert-True (Test-Path -LiteralPath (Join-Path $instance ('app\.agents\skills\' + $skill + '\SKILL.md')) -PathType Leaf) ("missing runtime skill: $skill")
         }

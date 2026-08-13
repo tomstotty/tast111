@@ -45,6 +45,17 @@ function Write-Utf8Json {
     [System.IO.File]::WriteAllText($Path, $json + [Environment]::NewLine, $encoding)
 }
 
+function Write-Utf8Text {
+    param(
+        [Parameter(Mandatory = $true)][string]$Path,
+        [Parameter(Mandatory = $true)][string]$Text
+    )
+    $directory = [System.IO.Path]::GetDirectoryName($Path)
+    [System.IO.Directory]::CreateDirectory($directory) | Out-Null
+    $encoding = New-Object System.Text.UTF8Encoding($false)
+    [System.IO.File]::WriteAllText($Path, $Text, $encoding)
+}
+
 function Copy-RequiredFile {
     param(
         [Parameter(Mandatory = $true)][string]$Source,
@@ -218,7 +229,7 @@ try {
     }
     Copy-RequiredFile -Source (Join-Path $source 'deploy\run-v2-windows.ps1') -Destination (Join-Path $stageRoot 'bin\run-v2-windows.ps1')
 
-    $relativeRoots = @('assignment', 'state', 'source', 'work', 'cache', 'temp', 'delivery', 'config')
+    $relativeRoots = @('assignment', 'state', 'source', 'work', 'cache', 'temp', 'delivery', 'config', 'cli-profile')
     foreach ($relativeRoot in $relativeRoots) {
         [System.IO.Directory]::CreateDirectory((Join-Path $stageRoot $relativeRoot)) | Out-Null
     }
@@ -227,6 +238,39 @@ try {
     $assignmentSha = (Get-FileHash -LiteralPath $assignmentTarget -Algorithm SHA256).Hash.ToLowerInvariant()
     $deliveryTemplateRelative = 'config\delivery-template.xlsx'
     Copy-RequiredFile -Source $templateSource -Destination (Join-Path $stageRoot $deliveryTemplateRelative)
+    $isolatedCodexHome = Join-Path $stageRoot 'cli-profile\.codex'
+    [System.IO.Directory]::CreateDirectory((Join-Path $isolatedCodexHome 'sessions')) | Out-Null
+    $minimalCodexConfig = @"
+include_apps_instructions = false
+include_collaboration_mode_instructions = false
+
+[skills]
+include_instructions = false
+
+[skills.bundled]
+enabled = false
+
+[orchestrator.skills]
+enabled = false
+
+[orchestrator.mcp]
+enabled = false
+
+[model_providers.super_relay]
+name = "OpenAI"
+base_url = "https://seed-code.bytedance.com/v1"
+wire_api = "responses"
+env_key = "$CliCredentialEnvironmentVariable"
+
+[features]
+js_repl = false
+plugins = false
+apps = false
+remote_plugin = false
+skill_search = false
+skill_mcp_dependency_install = false
+"@
+    Write-Utf8Text -Path (Join-Path $isolatedCodexHome 'config.toml') -Text ($minimalCodexConfig.Trim() + [Environment]::NewLine)
 
     $instanceConfig = [ordered]@{
         schema_version = 2
@@ -294,7 +338,7 @@ try {
         instance_root = $instance
         launcher = (Join-Path $instance 'bin\run-v2-windows.ps1')
         assignment_sha256 = $assignmentSha
-        independent_roots = $relativeRoots[0..6]
+        independent_roots = $relativeRoots
     } | ConvertTo-Json -Depth 8
     exit 0
 }

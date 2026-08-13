@@ -26,6 +26,7 @@
 - 热路径是 `preparing -> solver_execute -> calibrating -> checking`；真实 D/C 两次校准仍在候选检查前完成。
 - 同一实例在 `cache/repositories` 复用仓库 bare mirror，后续同仓库题只刷新冻结 C/D。
 - 每个 run 一条题面、一次 CLI、一个新 session、一个 turn；原始轨迹逐字节交付。
+- Task Agent 的 `CODEX_HOME`、`USERPROFILE`、`HOME`、`APPDATA` 和 `LOCALAPPDATA` 必须绑定实例专属 `cli-profile`；不继承控制器 session、Skills、插件或配置，轨迹发现共享 profile/Skills 即失败关闭。
 - 唯一调用前由 solver 本地验证所选 Codex 启动链、模型目录和原生补丁入口；失败不产生 claim
   或 session，修复环境后由后续唤醒继续同一确定性阶段。
 - 每条目标、单元、集成和回归命令真实运行 2 次，交付只写实际 2/2 证据。

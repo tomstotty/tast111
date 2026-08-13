@@ -64,6 +64,16 @@ function Copy-RequiredFile {
     [System.IO.File]::Copy($Source, $Destination, $false)
 }
 
+function Write-Utf8Text {
+    param(
+        [Parameter(Mandatory = $true)][string]$Path,
+        [Parameter(Mandatory = $true)][string]$Text
+    )
+    [System.IO.Directory]::CreateDirectory([System.IO.Path]::GetDirectoryName($Path)) | Out-Null
+    $encoding = New-Object System.Text.UTF8Encoding($false)
+    [System.IO.File]::WriteAllText($Path, $Text, $encoding)
+}
+
 function Copy-FilteredTree {
     param(
         [Parameter(Mandatory = $true)][string]$Source,
@@ -312,6 +322,51 @@ try {
     foreach ($relative in @('source', 'work', 'cache', 'temp', 'delivery', 'state\workflows')) {
         [System.IO.Directory]::CreateDirectory((Join-Path $stageRoot $relative)) | Out-Null
     }
+    $existingCliProfile = Join-Path $instance 'cli-profile'
+    $candidateCliProfile = Join-Path $stageRoot 'cli-profile'
+    $candidateCodexHome = Join-Path $candidateCliProfile '.codex'
+    if ([System.IO.Directory]::Exists($existingCliProfile)) {
+        Copy-FilteredTree -Source $existingCliProfile -Destination $candidateCliProfile
+    }
+    [System.IO.Directory]::CreateDirectory((Join-Path $candidateCodexHome 'sessions')) | Out-Null
+    $credentialName = [string]$instanceConfig.credentials.cli_environment_variable
+    if ($credentialName -notmatch '^[A-Za-z_][A-Za-z0-9_]*$') {
+        throw 'Existing instance CLI credential environment variable is invalid'
+    }
+    $minimalCodexConfig = @"
+include_apps_instructions = false
+include_collaboration_mode_instructions = false
+
+[skills]
+include_instructions = false
+
+[skills.bundled]
+enabled = false
+
+[orchestrator.skills]
+enabled = false
+
+[orchestrator.mcp]
+enabled = false
+
+[model_providers.super_relay]
+name = "OpenAI"
+base_url = "https://seed-code.bytedance.com/v1"
+wire_api = "responses"
+env_key = "$credentialName"
+
+[features]
+js_repl = false
+plugins = false
+apps = false
+remote_plugin = false
+skill_search = false
+skill_mcp_dependency_install = false
+"@
+    Write-Utf8Text -Path (Join-Path $candidateCodexHome 'config.toml') -Text ($minimalCodexConfig.Trim() + [Environment]::NewLine)
+    if ([System.IO.Directory]::Exists((Join-Path $candidateCodexHome 'skills')) -or [System.IO.Directory]::Exists((Join-Path $candidateCliProfile '.agents'))) {
+        throw 'Existing isolated Codex profile contains forbidden Skills'
+    }
 
     # Parse both scripts before execution so syntax failures stay outside the
     # installed app/bin transaction.
@@ -337,6 +392,8 @@ try {
         $newAppMoved = $false
         $oldBinMoved = $false
         $newBinMoved = $false
+        $newProfileMoved = $false
+        $oldProfileMoved = $false
         [System.IO.Directory]::CreateDirectory($backupRoot) | Out-Null
         try {
             [System.IO.Directory]::Move((Join-Path $instance 'app'), (Join-Path $backupRoot 'app'))
@@ -347,6 +404,12 @@ try {
             $oldBinMoved = $true
             [System.IO.Directory]::Move((Join-Path $stageRoot 'bin'), (Join-Path $instance 'bin'))
             $newBinMoved = $true
+            if ([System.IO.Directory]::Exists((Join-Path $instance 'cli-profile'))) {
+                [System.IO.Directory]::Move((Join-Path $instance 'cli-profile'), (Join-Path $backupRoot 'cli-profile'))
+                $oldProfileMoved = $true
+            }
+            [System.IO.Directory]::Move((Join-Path $stageRoot 'cli-profile'), (Join-Path $instance 'cli-profile'))
+            $newProfileMoved = $true
 
             $afterMode = Invoke-Mode -Launcher (Join-Path $instance 'bin\run-v2-windows.ps1') -Root $instance -Description 'Updated release validation'
             $preservedAfter = Get-PreservedHashes -Root $instance -Config $instanceConfig
@@ -361,6 +424,8 @@ try {
             $updateError = $_.Exception.Message
             $rollbackErrors = @()
             foreach ($operation in @(
+                [pscustomobject]@{ Applied = $newProfileMoved; Source = (Join-Path $instance 'cli-profile'); Destination = (Join-Path $stageRoot 'cli-profile') },
+                [pscustomobject]@{ Applied = $oldProfileMoved; Source = (Join-Path $backupRoot 'cli-profile'); Destination = (Join-Path $instance 'cli-profile') },
                 [pscustomobject]@{ Applied = $newBinMoved; Source = (Join-Path $instance 'bin'); Destination = (Join-Path $stageRoot 'bin') },
                 [pscustomobject]@{ Applied = $oldBinMoved; Source = (Join-Path $backupRoot 'bin'); Destination = (Join-Path $instance 'bin') },
                 [pscustomobject]@{ Applied = $newAppMoved; Source = (Join-Path $instance 'app'); Destination = (Join-Path $stageRoot 'app') },
@@ -405,6 +470,7 @@ try {
         application_sha256 = [string]$afterMode.mode.current_application_sha256
         staged_application_sha256 = [string]$candidateMode.mode.current_application_sha256
         preserved = @('instance.json', 'assignment', 'state', 'source', 'work', 'cache', 'temp', 'delivery', 'config')
+        created = @('cli-profile')
     } | ConvertTo-Json -Depth 8
     exit 0
 }

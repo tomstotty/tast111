@@ -80,6 +80,18 @@ class PipelineTests(unittest.TestCase):
         self.template.write_bytes(b"template")
         self.builder = self.root / "app" / "tools" / "builder.mjs"
         self.builder.write_text("export {};", encoding="utf-8")
+        self.cli_profile = self.root / "cli-profile"
+        self.codex_home = self.cli_profile / ".codex"
+        (self.codex_home / "sessions").mkdir(parents=True)
+        (self.codex_home / "config.toml").write_text(
+            "include_apps_instructions = false\n"
+            "include_collaboration_mode_instructions = false\n"
+            "[skills]\ninclude_instructions = false\n"
+            "[skills.bundled]\nenabled = false\n"
+            "[orchestrator.skills]\nenabled = false\n"
+            "[orchestrator.mcp]\nenabled = false\n",
+            encoding="utf-8",
+        )
         self.config = InstanceConfig(
             root=self.root,
             instance_id="instance-01",
@@ -95,6 +107,8 @@ class PipelineTests(unittest.TestCase):
             cli_credential_environment_variable="SUPER_RELAY_KEY",
             node_executable="node",
             artifact_tool_node_modules=str(self.root / "app"),
+            cli_profile_root=self.cli_profile,
+            codex_home=self.codex_home,
         )
         plan = VerificationPlan(
             ".",

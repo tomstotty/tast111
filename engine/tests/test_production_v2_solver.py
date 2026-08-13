@@ -85,7 +85,20 @@ class WindowsCodexSolverTests(unittest.TestCase):
             check=True,
         )
         self.run_dir = self.root / "run"
-        self.sessions = self.root / "profile" / ".codex" / "sessions"
+        self.profile = self.root / "profile"
+        self.codex_home = self.profile / ".codex"
+        self.codex_home.mkdir(parents=True)
+        (self.codex_home / "config.toml").write_text(
+            "include_apps_instructions = false\n"
+            "include_collaboration_mode_instructions = false\n"
+            "[skills]\ninclude_instructions = false\n"
+            "[skills.bundled]\nenabled = false\n"
+            "[orchestrator.skills]\nenabled = false\n"
+            "[orchestrator.mcp]\nenabled = false\n"
+            '[model_providers.super_relay]\nname="OpenAI"\n',
+            encoding="utf-8",
+        )
+        self.sessions = self.codex_home / "sessions"
         self.session_day = self.sessions / "2026" / "01" / "01"
         self.session_day.mkdir(parents=True)
         self.native_exe = self.root / "codex.exe"
@@ -121,6 +134,7 @@ class WindowsCodexSolverTests(unittest.TestCase):
 
     def solver(self) -> WindowsCodexSolver:
         return WindowsCodexSolver(
+            codex_home=self.codex_home,
             launcher=self.launcher,
             sessions_root=self.sessions,
             environment={"PATH": str(self.root), "USERPROFILE": str(self.root / "profile")},
@@ -174,6 +188,7 @@ class WindowsCodexSolverTests(unittest.TestCase):
         stale = self.root / ".codex" / "tmp" / "arg0" / "codex-arg0broken"
         stable = self.root / "stable-bin"
         solver = WindowsCodexSolver(
+            codex_home=self.codex_home,
             launcher=self.launcher,
             environment={
                 "PATH": os.pathsep.join((str(stale), str(stable), str(stable))),
@@ -280,6 +295,7 @@ class WindowsCodexSolverTests(unittest.TestCase):
 
         self.probe_mock.side_effect = change_catalog
         solver = WindowsCodexSolver(
+            codex_home=self.codex_home,
             launcher=self.launcher,
             model_catalog_path=catalog_path,
             sessions_root=self.sessions,
@@ -315,6 +331,7 @@ class WindowsCodexSolverTests(unittest.TestCase):
         prompt_path = self.root / "prompt.txt"
         prompt_path.write_text("修复问题。", encoding="utf-8")
         solver = WindowsCodexSolver(
+            codex_home=self.codex_home,
             launcher=self.launcher,
             model_catalog_path=bad_catalog,
             sessions_root=self.sessions,
@@ -333,6 +350,7 @@ class WindowsCodexSolverTests(unittest.TestCase):
 
     def test_environment_normalizes_required_windows_pathext_entries(self) -> None:
         solver = WindowsCodexSolver(
+            codex_home=self.codex_home,
             launcher=self.launcher,
             environment={
                 "Path": str(self.root),
@@ -345,6 +363,76 @@ class WindowsCodexSolverTests(unittest.TestCase):
             [".COM", ".PS1", ".EXE", ".BAT", ".CMD"],
             solver.environment["PATHEXT"].split(";"),
         )
+
+    def test_isolated_profile_overrides_all_inherited_user_locations(self) -> None:
+        controller = self.root / "controller-profile"
+        solver = WindowsCodexSolver(
+            codex_home=self.codex_home,
+            launcher=self.launcher,
+            environment={
+                "PATH": str(self.root),
+                "USERPROFILE": str(controller),
+                "HOME": str(controller),
+                "APPDATA": str(controller / "AppData" / "Roaming"),
+                "LOCALAPPDATA": str(controller / "AppData" / "Local"),
+                "CODEX_HOME": str(controller / ".codex"),
+                "GO_FACTORY_CONTROLLER_CODEX_HOME": str(controller / ".codex"),
+            },
+        )
+        self.assertEqual(str(self.codex_home.resolve()), solver.environment["CODEX_HOME"])
+        self.assertEqual(str(self.profile.resolve()), solver.environment["USERPROFILE"])
+        self.assertEqual(str(self.profile.resolve()), solver.environment["HOME"])
+        self.assertEqual(
+            str((self.profile / "AppData" / "Roaming").resolve()),
+            solver.environment["APPDATA"],
+        )
+        self.assertEqual(
+            str((self.profile / "AppData" / "Local").resolve()),
+            solver.environment["LOCALAPPDATA"],
+        )
+        self.assertNotIn(str(controller), "\n".join(solver.environment.values()))
+        self.assertNotIn("GO_FACTORY_CONTROLLER_CODEX_HOME", solver.environment)
+
+    def test_sessions_root_cannot_escape_isolated_codex_home(self) -> None:
+        with self.assertRaisesRegex(SolverError, "sessions_root"):
+            WindowsCodexSolver(
+                codex_home=self.codex_home,
+                launcher=self.launcher,
+                sessions_root=self.root / "shared" / ".codex" / "sessions",
+                environment={"PATH": str(self.root)},
+            )
+
+    def test_rollout_with_skills_instructions_fails_closed(self) -> None:
+        prompt = "修复边界值。"
+        prompt_path = self.root / "prompt.txt"
+        prompt_path.write_text(prompt, encoding="utf-8")
+        contaminated = rollout_bytes(prompt) + jsonl(
+            {
+                "type": "response_item",
+                "payload": {
+                    "type": "message",
+                    "role": "developer",
+                    "content": "<skills_instructions>leak</skills_instructions>",
+                },
+            }
+        )
+        path = self.session_day / f"rollout-2026-01-01T00-00-00-{SESSION_ID}.jsonl"
+        path.write_bytes(contaminated)
+        stdout = jsonl(
+            {"type": "thread.started", "thread_id": SESSION_ID},
+            {"type": "turn.started"},
+            {"type": "turn.completed"},
+        )
+        completed = subprocess.CompletedProcess([], 0, stdout, b"")
+        with mock.patch("production_v2.solver._invoke_codex", return_value=completed):
+            result = self.solver().execute_once(
+                workspace=self.workspace,
+                prompt_path=prompt_path,
+                run_dir=self.run_dir,
+            )
+        self.assertEqual("technical_failed", result["status"])
+        self.assertTrue(any("Skills" in error for error in result["errors"]))
+        self.assertFalse((self.run_dir / TRAJECTORY_ARTIFACT).exists())
 
     def test_one_native_invocation_uses_fixed_argv_and_copies_raw_session(self) -> None:
         prompt = '修复包含空格、"引号"、& | > % ! 和换行\n的解析问题。'
@@ -384,6 +472,18 @@ class WindowsCodexSolverTests(unittest.TestCase):
         self.assertIn("--sandbox", argv[1:fixed_end])
         sandbox_index = argv.index("--sandbox")
         self.assertEqual("danger-full-access", argv[sandbox_index + 1])
+        self.assertIn("--strict-config", argv[1:fixed_end])
+        self.assertIn("--ignore-rules", argv[1:fixed_end])
+        self.assertIn("skills.include_instructions=false", argv[1:fixed_end])
+        self.assertIn("skills.bundled.enabled=false", argv[1:fixed_end])
+        self.assertIn("orchestrator.skills.enabled=false", argv[1:fixed_end])
+        self.assertIn("orchestrator.mcp.enabled=false", argv[1:fixed_end])
+        for feature in (
+            "plugins", "apps", "remote_plugin", "skill_search",
+            "skill_mcp_dependency_install",
+        ):
+            index = argv.index(feature)
+            self.assertEqual("--disable", argv[index - 1])
         self.assertEqual("--config", argv[fixed_end])
         self.assertTrue(argv[fixed_end + 1].startswith("model_catalog_json="))
         catalog_path = Path(json.loads(argv[fixed_end + 1].split("=", 1)[1]))
@@ -422,6 +522,8 @@ class WindowsCodexSolverTests(unittest.TestCase):
         self.assertEqual(64, len(request["model_catalog"]["source_sha256"]))
         self.assertFalse(request["shell"])
         self.assertEqual("closed", request["stdin"])
+        self.assertEqual(str(self.codex_home.resolve()), request["profile_isolation"]["codex_home"])
+        self.assertTrue(request["profile_isolation"]["skills_injection_forbidden"])
         self.assertTrue((self.run_dir / CLAIM_ARTIFACT).is_file())
         self.assertTrue((self.run_dir / RESULT_ARTIFACT).is_file())
 

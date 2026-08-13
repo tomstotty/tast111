@@ -265,6 +265,7 @@ class ProductionPipeline:
             self.temp_attempt / "test-copies", cache_root=self.cache_attempt
         )
         self.solver = solver or WindowsCodexSolver(
+            codex_home=config.codex_home,
             credential_environment_variable=config.cli_credential_environment_variable
         )
         self.source_materializer = source_materializer

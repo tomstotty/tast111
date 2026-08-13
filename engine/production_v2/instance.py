@@ -85,6 +85,8 @@ class InstanceConfig:
     cli_credential_environment_variable: str
     node_executable: str
     artifact_tool_node_modules: str
+    cli_profile_root: Path
+    codex_home: Path
 
 
 def load_instance(path: Path | str) -> InstanceConfig:
@@ -142,6 +144,30 @@ def load_instance(path: Path | str) -> InstanceConfig:
     node_modules = str(runtime.get("artifact_tool_node_modules") or "").strip()
     if not node_executable or not node_modules:
         raise InstanceError("runtime 必须冻结 node_executable 与 artifact_tool_node_modules")
+    cli_profile_root = _inside(root, "cli-profile", "cli_profile_root", kind="directory")
+    codex_home = _inside(root, "cli-profile/.codex", "codex_home", kind="directory")
+    config_toml = codex_home / "config.toml"
+    if not config_toml.is_file() or config_toml.is_symlink() or _is_link_or_reparse(config_toml):
+        raise InstanceError("独立 Codex profile 缺少普通 config.toml")
+    try:
+        codex_config_text = config_toml.read_text(encoding="utf-8")
+    except OSError as exc:
+        raise InstanceError("独立 Codex profile 的 config.toml 不可读") from exc
+    required_isolation = {
+        "include_apps_instructions = false",
+        "include_collaboration_mode_instructions = false",
+        "[skills]",
+        "include_instructions = false",
+        "[skills.bundled]",
+        "[orchestrator.skills]",
+        "[orchestrator.mcp]",
+        "enabled = false",
+    }
+    if not required_isolation.issubset(set(codex_config_text.splitlines())):
+        raise InstanceError("独立 Codex profile 未关闭 Skills/Apps/协作上下文注入")
+    for forbidden in (codex_home / "skills", cli_profile_root / ".agents"):
+        if forbidden.exists():
+            raise InstanceError("Task Agent 的独立 profile 不得包含 Skills")
     return InstanceConfig(
         root=root,
         instance_id=instance_id,
@@ -154,6 +180,8 @@ def load_instance(path: Path | str) -> InstanceConfig:
         cli_credential_environment_variable=credential,
         node_executable=node_executable,
         artifact_tool_node_modules=node_modules,
+        cli_profile_root=cli_profile_root,
+        codex_home=codex_home,
     )
 
 
