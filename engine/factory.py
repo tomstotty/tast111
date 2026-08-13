@@ -1809,6 +1809,422 @@ def verify_task_agent_output_attestation(data: dict[str, Any], run_dir: Path) ->
     return record
 
 
+TECHNICAL_FAILURE_FORBIDDEN_ARTIFACTS = (
+    "task-agent-collect.json",
+    "verify.json",
+    "candidate",
+    "controller-review.json",
+    "controller-review-validation.json",
+)
+
+TECHNICAL_FAILURE_GATE_CHECKS = {
+    "task_agent_execution_succeeded": False,
+    "technical_failure_detected": True,
+    "one_shot_claim_preserved": True,
+    "raw_outputs_attested": True,
+    "failed_execute_phase_preserved": True,
+    "mechanical_failure_audit_preserved": True,
+    "submission_failure_audit_preserved": True,
+    "controller_policy_rejection_preserved": True,
+    "collect_not_run": True,
+    "verify_not_run": True,
+    "candidate_not_materialized": True,
+}
+
+
+def validate_empty_pre_session_technical_failure(
+    run_dir: Path,
+    run: dict[str, Any],
+) -> None:
+    """Prove the legacy zero-session failure shape without inventing a session."""
+    trajectory = run_dir / "trajectory.jsonl"
+    events = run_dir / TASK_STDOUT_EVENTS_NAME
+    session_binding = run_dir / TASK_SESSION_BINDING_NAME
+    if (
+        trajectory.stat().st_size != 0
+        or _path_lexists(session_binding)
+        or (
+            _path_lexists(events)
+            and (
+                not events.is_file()
+                or is_link_or_reparse(events)
+                or events.stat().st_size != 0
+            )
+        )
+        or run.get("session_id") not in {None, ""}
+    ):
+        raise FactoryError("空技术失败轨迹不得伪造或携带部分 session")
+
+    broker_path = run_dir / "relay-broker-attestation.json"
+    require_trusted_regular_file(broker_path, "空技术失败 Relay broker 证明")
+    require_no_link_components(broker_path, run_dir, "空技术失败 Relay broker 证明")
+    broker = load_json(broker_path)
+    broker_v3_keys = {
+        "schema_version", "bind_host", "upstream_scheme", "upstream_host_sha256",
+        "credential_forwarded_to_codex", "authorization_replaced", "request_count",
+        "unique_request_count", "response_count", "failure_count",
+        "extra_request_rejection_count", "request_body_bytes", "response_body_bytes",
+        "request_interval_seconds", "pacing_reservation_count", "paced_wait_count",
+        "paced_wait_seconds", "started_at", "stopped_at", "closed",
+    }
+    broker_v4_keys = broker_v3_keys | {"cooldown_completion_count"}
+    broker_v5_keys = broker_v4_keys | {
+        "queued_request_count", "queued_cancellation_count",
+        "queue_overflow_rejection_count", "max_queued_request_count",
+        "queued_wait_seconds",
+    }
+    broker_v2_keys = broker_v3_keys - {
+        "request_interval_seconds", "pacing_reservation_count",
+        "paced_wait_count", "paced_wait_seconds",
+    }
+    broker_version = broker.get("schema_version")
+    broker_shape_ok = (
+        (broker_version == 5 and set(broker) == broker_v5_keys)
+        or (broker_version == 4 and set(broker) == broker_v4_keys)
+        or (broker_version == 3 and set(broker) == broker_v3_keys)
+        or (broker_version == 2 and set(broker) == broker_v2_keys)
+    )
+    broker_pacing_ok = broker_version == 2 or (
+        isinstance(broker.get("request_interval_seconds"), int)
+        and 0 <= broker.get("request_interval_seconds") <= 3600
+        and broker.get("pacing_reservation_count") == 0
+        and broker.get("paced_wait_count") == 0
+        and broker.get("paced_wait_seconds") == 0
+        and (
+            broker_version == 3
+            or broker.get("cooldown_completion_count") == 0
+        )
+        and (
+            broker_version != 5
+            or (
+                broker.get("queued_request_count") == 0
+                and broker.get("queued_cancellation_count") == 0
+                and broker.get("queue_overflow_rejection_count") == 0
+                and broker.get("max_queued_request_count") == 0
+                and broker.get("queued_wait_seconds") == 0
+            )
+        )
+    )
+    if (
+        not broker_shape_ok
+        or broker.get("bind_host") != "127.0.0.1"
+        or broker.get("upstream_scheme") != "https"
+        or not re.fullmatch(
+            r"[0-9a-f]{64}", str(broker.get("upstream_host_sha256") or "")
+        )
+        or broker.get("credential_forwarded_to_codex") is not False
+        or broker.get("authorization_replaced") is not True
+        or broker.get("request_count") != 0
+        or broker.get("unique_request_count") != 0
+        or broker.get("response_count") != 0
+        or broker.get("failure_count") != 0
+        or broker.get("extra_request_rejection_count") != 0
+        or broker.get("request_body_bytes") != 0
+        or broker.get("response_body_bytes") != 0
+        or not broker_pacing_ok
+        or not isinstance(broker.get("started_at"), str)
+        or not broker.get("started_at")
+        or not isinstance(broker.get("stopped_at"), str)
+        or not broker.get("stopped_at")
+        or broker.get("closed") is not True
+        or run.get("relay_broker_attestation_sha256") != sha256_file(broker_path)
+    ):
+        raise FactoryError("空轨迹只能来自 broker 零请求且无 session 的完整技术拒收")
+
+
+def validate_sealed_task_agent_technical_failure(
+    data: dict[str, Any],
+    run_dir: Path,
+    *,
+    require_latest: bool = True,
+    allow_recoverable_generic_gate: bool = False,
+    bind_current_frozen_inputs: bool = True,
+) -> dict[str, Any]:
+    """Validate an immutable one-shot technical rejection without later stages.
+
+    ``hard_gate`` historically overwrote the specialized terminal gate with its
+    ordinary quality result.  Such a derived gate may be recovered, but only when
+    every underlying execution, output, audit and controller-rejection binding is
+    still exact.  A malformed specialized gate is never treated as recoverable.
+    """
+    if bind_current_frozen_inputs:
+        require_frozen_prepared_manifest(data)
+    sample_id = validated_id(data.get("sample_id"), "sample_id")
+    expected_parent = RUNS / sample_id
+    if (
+        not run_dir.is_dir()
+        or run_dir.parent.resolve() != expected_parent.resolve()
+        or is_link_or_reparse(run_dir)
+        or (require_latest and run_dir.resolve() != latest_run(sample_id).resolve())
+    ):
+        raise FactoryError("技术失败封存必须属于该样本最新且受控的 run")
+    require_no_link_components(run_dir, RUNS.parent, "technical failure run")
+
+    artifact_names = (
+        "run.json",
+        "agent-prompt.txt",
+        "task-agent-prepare.json",
+        "task-agent-execute.json",
+        "task-agent-launch.json",
+        "trajectory-audit.json",
+        "submission-audit.json",
+        "technical-failure-rejection.json",
+        "trajectory.jsonl",
+        "codex.stderr.log",
+        "final.md",
+    )
+    for name in artifact_names:
+        path = run_dir / name
+        require_trusted_regular_file(path, f"技术失败封存 {name}")
+        require_no_link_components(path, run_dir, f"技术失败封存 {name}")
+    forbidden_paths = tuple(run_dir / name for name in TECHNICAL_FAILURE_FORBIDDEN_ARTIFACTS)
+    if any(_path_lexists(path) for path in forbidden_paths):
+        raise FactoryError("技术失败封存不得混入 collect/verify/candidate/controller review")
+
+    run_path = run_dir / "run.json"
+    launch_path = run_dir / "task-agent-launch.json"
+    execute_path = run_dir / "task-agent-execute.json"
+    trajectory_path = run_dir / "trajectory-audit.json"
+    submission_path = run_dir / "submission-audit.json"
+    rejection_path = run_dir / "technical-failure-rejection.json"
+    gate_path = run_dir / "gate.json"
+    run = load_json(run_path)
+    launch = task_agent_launch(sample_id, run_dir.name)
+    launch_artifact = load_json(launch_path)
+    execute = load_json(execute_path)
+    trajectory = load_json(trajectory_path)
+    submission = load_json(submission_path)
+    rejection = load_json(rejection_path)
+    execution = run.get("agent_execution") if isinstance(run.get("agent_execution"), dict) else {}
+    reasons = execution.get("failure_reasons")
+    if not (
+        isinstance(reasons, list)
+        and reasons
+        and all(
+            isinstance(item, dict)
+            and set(item) == {"code", "detail"}
+            and isinstance(item.get("code"), str)
+            and bool(item.get("code"))
+            and isinstance(item.get("detail"), str)
+            and bool(item.get("detail"))
+            for item in reasons
+        )
+    ):
+        raise FactoryError("技术失败 run 缺少结构完整的机械失败原因")
+    reason_codes = [item["code"] for item in reasons]
+
+    prepared_path = sample_state(data) / "prepared.json"
+    frozen_manifest_path = sample_state(data) / "manifest.json"
+    if bind_current_frozen_inputs:
+        prepared = load_json(prepared_path)
+        frozen_manifest = load_json(frozen_manifest_path)
+        frozen_prompt = agent_prompt(frozen_manifest)
+        baseline_sha256 = tree_hash(sample_state(data) / "baseline")
+    else:
+        prepared = {}
+        frozen_manifest = data
+        frozen_prompt = agent_prompt(data)
+        baseline_sha256 = str(run.get("workspace_manifest_before_sha256") or "")
+    prompt_sha256 = hashlib.sha256(frozen_prompt.encode("utf-8")).hexdigest()
+    prompt_bytes = (run_dir / "agent-prompt.txt").read_text(encoding="utf-8").rstrip("\n")
+    if (
+        run.get("sample_id") != sample_id
+        or run.get("run_id") != run_dir.name
+        or run.get("status") != "technical-failure"
+        or run.get("input_manifest_sha256") != manifest_fingerprint(data)
+        or run.get("preparation_sha256") != preparation_fingerprint(data)
+        or run.get("prompt_sha256") != prompt_sha256
+        or prompt_bytes != frozen_prompt
+        or (
+            bind_current_frozen_inputs
+            and (
+                prepared.get("manifest_sha256") != manifest_fingerprint(frozen_manifest)
+                or (
+                    prepared.get("preparation_sha256")
+                    or preparation_fingerprint(frozen_manifest)
+                ) != preparation_fingerprint(data)
+                or prepared.get("prompt_sha256") not in {None, prompt_sha256}
+                or prepared.get("baseline_hash") != baseline_sha256
+            )
+        )
+        or execution.get("status") != "failed"
+        or execution.get("returncode") != run.get("returncode")
+        or execution.get("timed_out") != run.get("timed_out")
+    ):
+        raise FactoryError("技术失败 run 与当前 manifest、题面或冻结 D 基线不一致")
+    if (
+        launch is None
+        or launch_artifact != launch
+        or launch.get("sample_id") != sample_id
+        or launch.get("run_id") != run_dir.name
+        or launch.get("role") != "task_agent"
+        or launch.get("manifest_sha256") != manifest_fingerprint(data)
+        or launch.get("prompt_sha256") != prompt_sha256
+        or launch.get("workspace_before_sha256")
+        != run.get("workspace_manifest_before_sha256")
+        or launch.get("status") != "failed"
+        or launch.get("prompt_count") != 1
+        or launch.get("exec_count") != 1
+        or not launch.get("started_at")
+    ):
+        raise FactoryError("技术失败封存缺少一提示词、一 session、一次调用的独立账本")
+
+    if (run_dir / "trajectory.jsonl").stat().st_size == 0:
+        validate_empty_pre_session_technical_failure(run_dir, run)
+    else:
+        for name in (TASK_STDOUT_EVENTS_NAME, TASK_SESSION_BINDING_NAME):
+            path = run_dir / name
+            require_trusted_regular_file(path, f"技术失败封存 {name}")
+            require_no_link_components(path, run_dir, f"技术失败封存 {name}")
+        session = verify_session_rollout_binding(run_dir)
+        one_shot = session.get("rollout_one_shot")
+        if (
+            run.get("session_id") not in {None, session.get("session_id")}
+            or not isinstance(one_shot, dict)
+            or one_shot.get("task_started_count") != 1
+            or one_shot.get("user_message_count") != 1
+            or one_shot.get("prompt_matches") is not True
+            or one_shot.get("user_message_sha256") != prompt_sha256
+        ):
+            raise FactoryError("技术失败 session 没有严格绑定唯一冻结提示")
+
+    output_attestation = verify_task_agent_output_attestation(data, run_dir)
+    output_attestation_sha256 = manifest_fingerprint({
+        key: value for key, value in output_attestation.items() if key != "committed_at"
+    })
+    expected_raw_output_proof = {
+        key: {
+            "sha256": output_attestation[f"{key}_sha256"],
+            "bytes": output_attestation[f"{key}_bytes"],
+        }
+        for key in ("trajectory", "stderr", "final")
+    }
+    expected_rejection_bindings = {
+        "run_sha256": sha256_file(run_path),
+        "launch_sha256": sha256_file(launch_path),
+        "execute_phase_sha256": sha256_file(execute_path),
+        "trajectory_audit_sha256": sha256_file(trajectory_path),
+        "submission_audit_sha256": sha256_file(submission_path),
+    }
+    if (
+        not phase_artifact_valid(
+            run_dir / "task-agent-prepare.json", "pipeline", "task-agent-prepare",
+            status="completed",
+        )
+        or not phase_artifact_valid(
+            execute_path, "pipeline", "task-agent-execute", status="failed"
+        )
+        or execute.get("returncode") != run.get("returncode")
+        or execute.get("timed_out") != run.get("timed_out")
+        or execute.get("technical_failure_reason_codes") != reason_codes
+        or not phase_artifact_valid(
+            trajectory_path, "pipeline", "trajectory-audit", status="completed"
+        )
+        or trajectory.get("sample_id") != sample_id
+        or trajectory.get("run_id") != run_dir.name
+        or trajectory.get("hard_pass") is not False
+        or not phase_artifact_valid(
+            submission_path, "pipeline", "submission-audit", status="completed"
+        )
+        or submission.get("sample_id") != sample_id
+        or submission.get("run_id") != run_dir.name
+        or submission.get("hard_pass") is not False
+        or not phase_artifact_valid(
+            rejection_path, "pipeline", "technical-failure-rejection", status="completed"
+        )
+        or rejection.get("sample_id") != sample_id
+        or rejection.get("run_id") != run_dir.name
+        or rejection.get("decision") != "reject"
+        or rejection.get("rejection_kind") != "technical_failure"
+        or rejection.get("decision_owner") != "controller"
+        or rejection.get("decision_mode") != "script-derived-final-rejection"
+        or rejection.get("semantic_review_performed") is not False
+        or rejection.get("automatic_retry_performed") is not False
+        or rejection.get("collect_performed") is not False
+        or rejection.get("verify_performed") is not False
+        or rejection.get("reason_codes") != reason_codes
+        or rejection.get("reasons") != reasons
+        or rejection.get("execution") != {
+            "started_at": run.get("started_at"),
+            "finished_at": run.get("finished_at"),
+            "returncode": run.get("returncode"),
+            "timed_out": run.get("timed_out"),
+        }
+        or rejection.get("raw_output_proof") != expected_raw_output_proof
+        or rejection.get("output_attestation_sha256") != output_attestation_sha256
+        or (
+            run.get("output_attestation_sha256") is not None
+            and run.get("output_attestation_sha256") != output_attestation_sha256
+        )
+        or rejection.get("artifact_bindings") != expected_rejection_bindings
+    ):
+        raise FactoryError("技术失败 execute、审计或拒收证明的身份/原因/哈希绑定不完整")
+
+    expected_gate_bindings = {
+        "technical_failure_rejection_sha256": sha256_file(rejection_path),
+        "trajectory_audit_sha256": sha256_file(trajectory_path),
+        "submission_audit_sha256": sha256_file(submission_path),
+        "task_agent_execute_sha256": sha256_file(execute_path),
+        "task_agent_launch_sha256": sha256_file(launch_path),
+    }
+    existing_gate: dict[str, Any] | None = None
+    if _path_lexists(gate_path):
+        require_trusted_regular_file(gate_path, "技术失败 gate")
+        require_no_link_components(gate_path, run_dir, "技术失败 gate")
+        existing_gate = load_json(gate_path)
+        if existing_gate.get("rejection_kind") == "technical_failure":
+            if (
+                existing_gate.get("sample_id") != sample_id
+                or existing_gate.get("run_id") != run_dir.name
+                or existing_gate.get("decision") != "rejected"
+                or not isinstance(existing_gate.get("gated_at"), str)
+                or not existing_gate.get("gated_at")
+                or existing_gate.get("technical_failure_reason_codes") != reason_codes
+                or existing_gate.get("checks") != TECHNICAL_FAILURE_GATE_CHECKS
+                or existing_gate.get("artifact_bindings") != expected_gate_bindings
+                or existing_gate.get("controller_review") != {
+                    "recommendation": "reject",
+                    "mode": "script-derived-final-rejection",
+                    "semantic_review_performed": False,
+                    "eligible_for_final_dataset": False,
+                }
+            ):
+                raise FactoryError("既有技术失败 gate 与受信封存证据不一致")
+        elif not (
+            allow_recoverable_generic_gate
+            and existing_gate.get("sample_id") == sample_id
+            and existing_gate.get("run_id") == run_dir.name
+            and existing_gate.get("decision") == "rejected"
+            and existing_gate.get("rejection_kind") is None
+            and isinstance(existing_gate.get("gated_at"), str)
+            and bool(existing_gate.get("gated_at"))
+            and isinstance(existing_gate.get("checks"), dict)
+            and bool(existing_gate.get("checks"))
+            and all(isinstance(value, bool) for value in existing_gate["checks"].values())
+            and not all(existing_gate["checks"].values())
+            and isinstance(existing_gate.get("artifact_bindings"), dict)
+            and isinstance(existing_gate.get("batch_evidence"), dict)
+            and isinstance(existing_gate.get("source_attestation_errors"), list)
+            and isinstance(existing_gate.get("controller_review"), dict)
+        ):
+            raise FactoryError("技术失败 gate 不是可信专用终态，也不是可恢复的旧普通覆盖")
+
+    return {
+        "run": run,
+        "launch": launch,
+        "execution": execution,
+        "reasons": reasons,
+        "reason_codes": reason_codes,
+        "output_attestation": output_attestation,
+        "output_attestation_sha256": output_attestation_sha256,
+        "rejection": rejection,
+        "expected_gate_bindings": expected_gate_bindings,
+        "existing_gate": existing_gate,
+        "baseline_tree_sha256": baseline_sha256,
+        "prompt_sha256": prompt_sha256,
+    }
+
+
 def rejected_run_rerun_evidence(
     data: dict[str, Any],
     previous_run_dir: Path,
@@ -10072,9 +10488,27 @@ def prepare_rejected_task_agent_rerun(data: dict[str, Any]) -> dict[str, Any]:
     """主控制器显式入口：完整 rejected gate 后从冻结 D 创建全新 run。"""
     ensure_slot_clean_before_next_sample(str(data.get("sample_id") or ""))
     require_valid(data)
+    require_frozen_prepared_manifest(data)
     lock_path = acquire_task_sample_lock(data["sample_id"])
     try:
         previous_run_dir = latest_run(data["sample_id"])
+        require_trusted_regular_file(previous_run_dir / "run.json", "上一 rejected run")
+        require_no_link_components(
+            previous_run_dir / "run.json", previous_run_dir, "上一 rejected run"
+        )
+        previous_run = load_json(previous_run_dir / "run.json")
+        technical_marker = any((
+            previous_run.get("status") == "technical-failure",
+            _path_lexists(previous_run_dir / "technical-failure-rejection.json"),
+        ))
+        if technical_marker:
+            # A generic hard-gate invocation used to overwrite the specialized
+            # terminal gate after a fully attested transport/runtime failure.  Rebuild
+            # that derived gate only after the immutable failed execution, audits,
+            # output/session identity and rejection record have all been revalidated.
+            # This never performs collect, verify, semantic review or another model
+            # request.
+            technical_failure_gate(data, previous_run_dir)
         rerun_evidence = rejected_run_rerun_evidence(data, previous_run_dir)
         return prepare_task_agent_under_sample_lock(
             data,
@@ -12998,10 +13432,32 @@ def hard_gate(data: dict[str, Any], run_dir: Path | None = None) -> dict[str, An
     if run_dir.parent.resolve() != expected_run_parent.resolve() or is_link_or_reparse(run_dir):
         raise FactoryError("gate 只能消费该样本受控 runs 目录中的真实 run")
     require_no_link_components(run_dir, RUNS.parent, "gate run")
-    run = load_json(run_dir / "run.json")
-    candidate = local_run_artifact_path(run.get("candidate_workspace"), run_dir / "candidate")
+    run_path = run_dir / "run.json"
+    require_trusted_regular_file(run_path, "gate run.json")
+    require_no_link_components(run_path, run_dir, "gate run.json")
+    run = load_json(run_path)
     if run.get("sample_id") != data["sample_id"] or run.get("run_id") != run_dir.name:
         raise FactoryError("gate 的 run.json 身份与目标 run 不一致")
+    technical_marker = any((
+        run.get("status") == "technical-failure",
+        _path_lexists(run_dir / "technical-failure-rejection.json"),
+    ))
+    gate_path = run_dir / "gate.json"
+    if _path_lexists(gate_path):
+        require_trusted_regular_file(gate_path, "既有 gate")
+        require_no_link_components(gate_path, run_dir, "既有 gate")
+        existing_gate = load_json(gate_path)
+        if (
+            existing_gate.get("rejection_kind") == "technical_failure"
+            and not technical_marker
+        ):
+            raise FactoryError("普通 run 不得覆盖缺少受信技术失败封存的专用 gate")
+    if technical_marker:
+        # A technical failure deliberately has no collect/verify/controller-review
+        # artifacts.  Never reinterpret it with the ordinary quality gate, which
+        # would both demand impossible phases and destroy the terminal gate binding.
+        return technical_failure_gate(data, run_dir)
+    candidate = local_run_artifact_path(run.get("candidate_workspace"), run_dir / "candidate")
     calibration = load_json(state / "calibration.json") if (state / "calibration.json").exists() else {}
     verify = load_json(run_dir / "verify.json") if (run_dir / "verify.json").exists() else {}
     trajectory_report = load_json(run_dir / "trajectory-audit.json") if (run_dir / "trajectory-audit.json").exists() else {}
@@ -13405,84 +13861,23 @@ def technical_failure_rejection(
     )
 
 
-def technical_failure_gate(data: dict[str, Any], run_dir: Path) -> dict[str, Any]:
+def technical_failure_gate(
+    data: dict[str, Any],
+    run_dir: Path,
+    *,
+    require_latest: bool = True,
+    bind_current_frozen_inputs: bool = True,
+) -> dict[str, Any]:
     """Write a terminal rejected gate for an attested Task Agent technical failure."""
-    run = load_json(run_dir / "run.json")
-    execution = run.get("agent_execution") if isinstance(run.get("agent_execution"), dict) else {}
-    reasons = execution.get("failure_reasons") if isinstance(execution.get("failure_reasons"), list) else []
-    launch = task_agent_launch(data["sample_id"], run_dir.name)
-    launch_artifact = (
-        load_json(run_dir / "task-agent-launch.json")
-        if (run_dir / "task-agent-launch.json").is_file()
-        else {}
+    sealed = validate_sealed_task_agent_technical_failure(
+        data,
+        run_dir,
+        require_latest=require_latest,
+        allow_recoverable_generic_gate=True,
+        bind_current_frozen_inputs=bind_current_frozen_inputs,
     )
-    output_attested = False
-    try:
-        verify_task_agent_output_attestation(data, run_dir)
-        output_attested = True
-    except FactoryError:
-        output_attested = False
-    rejection = (
-        load_json(run_dir / "technical-failure-rejection.json")
-        if (run_dir / "technical-failure-rejection.json").is_file()
-        else {}
-    )
-    trajectory = (
-        load_json(run_dir / "trajectory-audit.json")
-        if (run_dir / "trajectory-audit.json").is_file()
-        else {}
-    )
-    submission = (
-        load_json(run_dir / "submission-audit.json")
-        if (run_dir / "submission-audit.json").is_file()
-        else {}
-    )
-    checks = {
-        "task_agent_execution_succeeded": False,
-        "technical_failure_detected": bool(reasons),
-        "one_shot_claim_preserved": bool(
-            launch
-            and launch == launch_artifact
-            and launch.get("status") == "failed"
-            and launch.get("prompt_count") == 1
-            and launch.get("exec_count") == 1
-            and bool(launch.get("started_at"))
-        ),
-        "raw_outputs_attested": output_attested,
-        "failed_execute_phase_preserved": phase_artifact_valid(
-            run_dir / "task-agent-execute.json",
-            "pipeline",
-            "task-agent-execute",
-            status="failed",
-        ),
-        "mechanical_failure_audit_preserved": bool(
-            phase_artifact_valid(run_dir / "trajectory-audit.json", "pipeline", "trajectory-audit")
-            and trajectory.get("hard_pass") is False
-        ),
-        "submission_failure_audit_preserved": bool(
-            phase_artifact_valid(run_dir / "submission-audit.json", "pipeline", "submission-audit")
-            and submission.get("hard_pass") is False
-        ),
-        "controller_policy_rejection_preserved": bool(
-            phase_artifact_valid(
-                run_dir / "technical-failure-rejection.json",
-                "pipeline",
-                "technical-failure-rejection",
-            )
-            and rejection.get("decision") == "reject"
-            and rejection.get("decision_owner") == "controller"
-            and rejection.get("decision_mode") == "script-derived-final-rejection"
-            and rejection.get("semantic_review_performed") is False
-            and rejection.get("automatic_retry_performed") is False
-        ),
-        "collect_not_run": not (run_dir / "task-agent-collect.json").exists(),
-        "verify_not_run": not (run_dir / "verify.json").exists(),
-        "candidate_not_materialized": not (run_dir / "candidate").exists(),
-    }
-    required_integrity = {key: value for key, value in checks.items() if key != "task_agent_execution_succeeded"}
-    if not all(required_integrity.values()):
-        failed = [key for key, value in required_integrity.items() if not value]
-        raise FactoryError("技术失败 gate 的封存完整性不成立: " + ", ".join(failed))
+    reasons = sealed["reasons"]
+    checks = dict(TECHNICAL_FAILURE_GATE_CHECKS)
     result = {
         "sample_id": data["sample_id"],
         "run_id": run_dir.name,
@@ -13499,15 +13894,7 @@ def technical_failure_gate(data: dict[str, Any], run_dir: Path) -> dict[str, Any
             "semantic_review_performed": False,
             "eligible_for_final_dataset": False,
         },
-        "artifact_bindings": {
-            "technical_failure_rejection_sha256": sha256_file(
-                run_dir / "technical-failure-rejection.json"
-            ),
-            "trajectory_audit_sha256": sha256_file(run_dir / "trajectory-audit.json"),
-            "submission_audit_sha256": sha256_file(run_dir / "submission-audit.json"),
-            "task_agent_execute_sha256": sha256_file(run_dir / "task-agent-execute.json"),
-            "task_agent_launch_sha256": sha256_file(run_dir / "task-agent-launch.json"),
-        },
+        "artifact_bindings": sealed["expected_gate_bindings"],
     }
     write_json(run_dir / "gate.json", result)
     return result

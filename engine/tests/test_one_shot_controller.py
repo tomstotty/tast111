@@ -701,8 +701,20 @@ class SyntheticRun:
             timed_out=False,
             technical_failure_reason_codes=["nonzero_returncode"],
         )
+        # This helper deliberately constructs an older historical run while a
+        # newer fixture run already exists.  Exercise the same deterministic
+        # sealing stages directly, reserving the production finalizer's strict
+        # latest-run/current-frozen-state contract for real execution.
         with mock.patch.object(factory, "require_valid"):
-            gate = factory.finalize_task_agent_technical_failure(self.data, prior)
+            factory.trajectory_audit(self.data, prior)
+            factory.audit_submission_artifacts(self.data, prior)
+            factory.technical_failure_rejection(self.data, prior)
+            gate = factory.technical_failure_gate(
+                self.data,
+                prior,
+                require_latest=False,
+                bind_current_frozen_inputs=False,
+            )
         if gate.get("decision") != "rejected":
             raise AssertionError(gate)
 

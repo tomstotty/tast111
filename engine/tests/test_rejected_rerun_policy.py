@@ -548,6 +548,113 @@ class RejectedRunRerunPolicyTests(unittest.TestCase):
         evidence = factory.rejected_run_rerun_evidence(self.data, previous)
         self.assertEqual("technical_failure", evidence["previous_rejection_kind"])
 
+    def test_hard_gate_does_not_downgrade_a_sealed_technical_failure(self) -> None:
+        previous = self.make_technical_failure_run()
+        original = factory.load_json(previous / "gate.json")
+
+        with mock.patch.object(factory, "require_automated_source_policy"):
+            rebuilt = factory.hard_gate(self.data, previous)
+
+        self.assertEqual("technical_failure", rebuilt["rejection_kind"])
+        self.assertEqual(factory.TECHNICAL_FAILURE_GATE_CHECKS, rebuilt["checks"])
+        self.assertEqual(original["artifact_bindings"], rebuilt["artifact_bindings"])
+        self.assertFalse((previous / "task-agent-collect.json").exists())
+        self.assertFalse((previous / "verify.json").exists())
+
+    def test_complete_technical_rejection_recovers_a_legacy_generic_gate(self) -> None:
+        previous = self.make_technical_failure_run()
+        factory.write_json(previous / "gate.json", {
+            "sample_id": self.data["sample_id"],
+            "run_id": previous.name,
+            "gated_at": "2026-08-12T00:02:00+00:00",
+            "decision": "rejected",
+            "checks": {"trajectory_complete": False, "repeat_contract": True},
+            "artifact_bindings": {},
+            "batch_evidence": {},
+            "source_attestation_errors": [],
+            "controller_review": {},
+        })
+
+        with mock.patch.object(factory, "require_automated_source_policy"):
+            rebuilt = factory.hard_gate(self.data, previous)
+        evidence = factory.rejected_run_rerun_evidence(self.data, previous)
+
+        self.assertEqual("technical_failure", rebuilt["rejection_kind"])
+        self.assertEqual("technical_failure", evidence["previous_rejection_kind"])
+
+    def test_arbitrary_minimal_generic_gate_does_not_enable_recovery(self) -> None:
+        previous = self.make_technical_failure_run()
+        factory.write_json(previous / "gate.json", {
+            "sample_id": self.data["sample_id"],
+            "run_id": previous.name,
+            "gated_at": "2026-08-12T00:02:00+00:00",
+            "decision": "rejected",
+            "checks": {"fabricated": False},
+        })
+
+        with (
+            mock.patch.object(factory, "require_automated_source_policy"),
+            self.assertRaisesRegex(factory.FactoryError, "可恢复的旧普通覆盖"),
+        ):
+            factory.hard_gate(self.data, previous)
+
+    def test_tampered_technical_rejection_cannot_be_rebuilt(self) -> None:
+        previous = self.make_technical_failure_run()
+        rejection = factory.load_json(previous / "technical-failure-rejection.json")
+        rejection["reasons"][0]["detail"] = "伪造原因"
+        factory.write_json(previous / "technical-failure-rejection.json", rejection)
+
+        with (
+            mock.patch.object(factory, "require_automated_source_policy"),
+            self.assertRaisesRegex(factory.FactoryError, "身份/原因/哈希绑定"),
+        ):
+            factory.hard_gate(self.data, previous)
+
+    def test_technical_failure_mixed_with_later_quality_artifacts_fails_closed(self) -> None:
+        previous = self.make_technical_failure_run()
+        self.phase(previous, "task-agent-collect.json", "task-agent-collect")
+        factory.write_json(
+            previous / "verify.json",
+            {"schema_version": 2, "sample_id": self.data["sample_id"]},
+        )
+
+        with (
+            mock.patch.object(factory, "require_automated_source_policy"),
+            self.assertRaisesRegex(factory.FactoryError, "不得混入"),
+        ):
+            factory.hard_gate(self.data, previous)
+
+    def test_malformed_specialized_gate_is_not_treated_as_legacy_generic_gate(self) -> None:
+        previous = self.make_technical_failure_run()
+        gate = factory.load_json(previous / "gate.json")
+        gate["checks"].pop("raw_outputs_attested")
+        factory.write_json(previous / "gate.json", gate)
+
+        with (
+            mock.patch.object(factory, "require_automated_source_policy"),
+            self.assertRaisesRegex(factory.FactoryError, "既有技术失败 gate"),
+        ):
+            factory.hard_gate(self.data, previous)
+
+    def test_ordinary_quality_rejection_still_requires_all_quality_phases(self) -> None:
+        previous = self.make_gated_rejected_run()
+        (previous / "controller-review-validation.json").unlink()
+
+        with self.assertRaisesRegex(factory.FactoryError, "尚未完成全部质量阶段"):
+            factory.rejected_run_rerun_evidence(self.data, previous)
+
+    def test_ordinary_run_cannot_overwrite_an_unbacked_specialized_gate(self) -> None:
+        previous = self.make_gated_rejected_run()
+        gate = factory.load_json(previous / "gate.json")
+        gate["rejection_kind"] = "technical_failure"
+        factory.write_json(previous / "gate.json", gate)
+
+        with (
+            mock.patch.object(factory, "require_automated_source_policy"),
+            self.assertRaisesRegex(factory.FactoryError, "普通 run 不得覆盖"),
+        ):
+            factory.hard_gate(self.data, previous)
+
     def test_empty_final_is_a_technical_failure_even_with_zero_returncode(self) -> None:
         previous = self.make_technical_failure_run(
             returncode=0,
