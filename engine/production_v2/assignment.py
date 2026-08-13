@@ -127,6 +127,18 @@ class TaskDefinition:
     def branch(self) -> str:
         return self.sample_id
 
+    @property
+    def public_reproduction_test_paths(self) -> tuple[str, ...]:
+        """Public name for the legacy frozen-assignment field."""
+
+        return self.expected_hidden_test_paths
+
+    @property
+    def reproduction_test_delta_sha256(self) -> str:
+        """Public name for the legacy frozen-assignment field."""
+
+        return self.test_delta_sha256
+
 
 @dataclass(frozen=True)
 class InstanceAssignment:
@@ -236,14 +248,18 @@ def _task(slot: Mapping[str, Any], controller: str) -> TaskDefinition:
             verification.get("regression"), "verification.regression", allow_empty=False
         ),
     )
+    legacy_delta = source.get("test_delta_sha256")
+    public_delta = source.get("reproduction_test_delta_sha256")
+    if legacy_delta is not None and public_delta is not None and legacy_delta != public_delta:
+        raise AssignmentError("公开复现测试摘要的新旧字段冲突")
     test_delta_sha = _string(
-        source.get("test_delta_sha256"),
-        "source_attestation.test_delta_sha256",
+        public_delta if public_delta is not None else legacy_delta,
+        "source_attestation.reproduction_test_delta_sha256",
         minimum=64,
         maximum=64,
     )
     if not SHA256.fullmatch(test_delta_sha):
-        raise AssignmentError("source_attestation.test_delta_sha256 非法")
+        raise AssignmentError("source_attestation.reproduction_test_delta_sha256 非法")
     prompt_sha = hashlib.sha256(prompt.encode("utf-8")).hexdigest()
     commands_payload = json.dumps(
         {
@@ -275,7 +291,10 @@ def _task(slot: Mapping[str, Any], controller: str) -> TaskDefinition:
             definition.get("expected_source_paths"), "expected_source_paths"
         ),
         expected_hidden_test_paths=_string_list(
-            definition.get("expected_hidden_test_paths"), "expected_hidden_test_paths"
+            definition.get("public_reproduction_test_paths")
+            if definition.get("public_reproduction_test_paths") is not None
+            else definition.get("expected_hidden_test_paths"),
+            "public_reproduction_test_paths",
         ),
         verification=plan,
         windows_compatibility_sha256=windows_sha,

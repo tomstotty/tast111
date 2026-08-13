@@ -43,7 +43,7 @@ lifecycle，因此业务 assignment 或 pipeline 故障不会遮住顶层状态�
 ## 单题状态机
 
 ```text
-ready -> preparing -> solver_execute -> calibrating -> checking
+ready -> preparing -> calibrating -> solver_execute -> checking
       -> awaiting_controller_review
            ├─ reject -> rejected
            └─ accept -> publishing -> exporting -> cleaning -> delivered

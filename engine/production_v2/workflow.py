@@ -27,8 +27,8 @@ class WorkflowError(RuntimeError):
 # 细碎的 collect/verify/机械检查合并为 checking，降低恢复点和门禁数量。
 STAGES: tuple[tuple[str, str], ...] = (
     ("preparing", "script"),
-    ("solver_execute", "solver_cli"),
     ("calibrating", "script"),
+    ("solver_execute", "solver_cli"),
     ("checking", "script"),
     ("controller_review", "controller"),
     ("publishing", "script"),

@@ -1,7 +1,7 @@
 """Windows 原生 v2 的洁净、创建式 Git 发布。
 
-发布阶段不运行测试，也不信任候选工作区中的 Git 历史。它从普通文件树重建一个
-只有单次人工提交的新仓库，把 C 提交专属的隐藏测试覆盖层加入公开树，再以
+发布阶段不运行测试，也不信任输入工作区中的 Git 历史。它从已验收的故障普通文件树重建一个
+只有单次人工提交的新仓库，核对公开复现测试覆盖层，再以
 ``force-with-lease=<ref>:`` 保证远端分支只能创建、不能覆盖。
 """
 
@@ -27,7 +27,7 @@ class PublicationError(RuntimeError):
 
 AUTHOR_NAME = "Go Task Maintainer"
 AUTHOR_EMAIL = "go-task-maintainer@users.noreply.github.com"
-COMMIT_MESSAGE = "Fix repository behavior"
+COMMIT_MESSAGE = "Reproduce repository bug"
 COMMIT_DATE = "2000-01-01T00:00:00+00:00"
 
 _BRANCH_COMPONENT = re.compile(r"^[A-Za-z0-9][A-Za-z0-9.-]{0,63}$")
@@ -179,18 +179,18 @@ def _assert_regular_tree(root: Path, *, ignore_git: bool) -> None:
 
 def _normalize_relative(value: str) -> str:
     if not isinstance(value, str) or not value.strip():
-        raise PublicationError("隐藏测试路径不能为空")
+        raise PublicationError("公开复现测试路径不能为空")
     if "\\" in value:
         value = value.replace("\\", "/")
     path = PurePosixPath(value)
     if path.is_absolute() or not path.parts:
-        raise PublicationError(f"隐藏测试路径必须是相对路径: {value}")
+        raise PublicationError(f"公开复现测试路径必须是相对路径: {value}")
     if any(part in {"", ".", ".."} for part in path.parts):
-        raise PublicationError(f"隐藏测试路径禁止越界: {value}")
+        raise PublicationError(f"公开复现测试路径禁止越界: {value}")
     if any(":" in part or "\x00" in part for part in path.parts):
-        raise PublicationError(f"隐藏测试路径包含非法字符: {value}")
+        raise PublicationError(f"公开复现测试路径包含非法字符: {value}")
     if any(part.casefold() == ".git" for part in path.parts):
-        raise PublicationError("隐藏测试不能写入 .git")
+        raise PublicationError("公开复现测试不能写入 .git")
     return path.as_posix()
 
 
@@ -210,20 +210,20 @@ def _validate_hidden_overlay(
 ) -> tuple[tuple[str, ...], dict[str, str]]:
     normalized = tuple(_normalize_relative(value) for value in hidden_paths)
     if not normalized:
-        raise PublicationError("发布必须显式提供 C-only 隐藏测试清单")
+        raise PublicationError("发布必须显式提供公开复现测试清单")
     folded = [value.casefold() for value in normalized]
     if len(set(folded)) != len(folded):
-        raise PublicationError("隐藏测试清单存在重复或大小写冲突路径")
+        raise PublicationError("公开复现测试清单存在重复或大小写冲突路径")
 
     actual = _file_manifest(overlay_root, ignore_git=False)
     actual_folded = [key.casefold() for key in actual]
     if len(set(actual_folded)) != len(actual_folded):
-        raise PublicationError("隐藏测试覆盖层包含 Windows 大小写冲突路径")
+        raise PublicationError("公开复现测试覆盖层包含 Windows 大小写冲突路径")
     if set(actual) != set(normalized):
         missing = sorted(set(normalized) - set(actual))
         extra = sorted(set(actual) - set(normalized))
         raise PublicationError(
-            f"隐藏测试覆盖层与清单不一致，missing={missing}, extra={extra}"
+            f"公开复现测试覆盖层与清单不一致，missing={missing}, extra={extra}"
         )
     manifest = {relative: actual[relative] for relative in normalized}
     return normalized, manifest
@@ -246,11 +246,11 @@ def _apply_overlay(
     for relative in hidden_paths:
         source = overlay_root.joinpath(*PurePosixPath(relative).parts)
         if not source.is_file() or _is_link_or_reparse(source):
-            raise PublicationError(f"隐藏测试不是普通文件: {relative}")
+            raise PublicationError(f"公开复现测试不是普通文件: {relative}")
         destination = published_root.joinpath(*PurePosixPath(relative).parts)
         destination.parent.mkdir(parents=True, exist_ok=True)
         if destination.exists() and _is_link_or_reparse(destination):
-            raise PublicationError(f"隐藏测试目标是链接或重解析点: {relative}")
+            raise PublicationError(f"公开复现测试目标是链接或重解析点: {relative}")
         shutil.copy2(source, destination)
 
 
@@ -584,7 +584,7 @@ def _clone_and_verify(
         raise PublicationError("远端临时 clone 的文件树与发布树不一致")
     for relative, digest in expected_hidden.items():
         if remote_manifest.get(relative) != digest:
-            raise PublicationError(f"远端缺少或改写隐藏测试: {relative}")
+            raise PublicationError(f"远端缺少或改写公开复现测试: {relative}")
 
     metadata = _run_git(
         [
@@ -649,7 +649,7 @@ def publish_clean_branch(request: PublicationRequest) -> PublicationReceipt:
     _assert_regular_tree(candidate_root, ignore_git=True)
     _assert_regular_tree(overlay_root, ignore_git=False)
     if _paths_overlap(candidate_root, overlay_root):
-        raise PublicationError("候选树与隐藏测试覆盖层必须分离")
+        raise PublicationError("故障树与公开复现测试覆盖层必须分离")
     normalized_hidden, overlay_manifest = _validate_hidden_overlay(
         overlay_root, request.hidden_paths
     )
@@ -657,7 +657,7 @@ def publish_clean_branch(request: PublicationRequest) -> PublicationReceipt:
     if _paths_overlap(scratch_target, candidate_root):
         raise PublicationError("scratch_root 必须与候选树完全分离")
     if _paths_overlap(scratch_target, overlay_root):
-        raise PublicationError("scratch_root 必须与隐藏测试树完全分离")
+        raise PublicationError("scratch_root 必须与公开复现测试树完全分离")
     scratch_root = _owned_directory(scratch_target, "scratch_root")
     remote_url, remote_identity_sha256, local_remote = _remote_identity(request.remote_url)
     if local_remote is not None and (
@@ -665,7 +665,7 @@ def publish_clean_branch(request: PublicationRequest) -> PublicationReceipt:
         or _paths_overlap(local_remote, overlay_root)
         or _paths_overlap(local_remote, scratch_root)
     ):
-        raise PublicationError("本地 Git 远端必须与候选、隐藏测试和临时树分离")
+        raise PublicationError("本地 Git 远端必须与故障树、公开复现测试和临时树分离")
     receipt_path = Path(request.receipt_path)
     receipt_parent = receipt_path.parent.resolve(strict=False)
     if (
@@ -674,7 +674,7 @@ def publish_clean_branch(request: PublicationRequest) -> PublicationReceipt:
         or receipt_parent == overlay_root
         or overlay_root in receipt_parent.parents
     ):
-        raise PublicationError("receipt 不能写入候选树或隐藏测试树")
+        raise PublicationError("receipt 不能写入故障树或公开复现测试树")
     if local_remote is not None and (
         receipt_parent == local_remote or local_remote in receipt_parent.parents
     ):
@@ -699,7 +699,7 @@ def publish_clean_branch(request: PublicationRequest) -> PublicationReceipt:
             existing_spelling = candidate_spelling.get(relative.casefold())
             if existing_spelling is not None and existing_spelling != relative:
                 raise PublicationError(
-                    f"隐藏测试路径大小写与候选树不一致: {relative}"
+                    f"公开复现测试路径大小写与故障树不一致: {relative}"
                 )
         _apply_overlay(published_root, overlay_root, normalized_hidden)
         _assert_regular_tree(published_root, ignore_git=True)

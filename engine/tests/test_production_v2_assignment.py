@@ -97,6 +97,23 @@ class AssignmentTests(unittest.TestCase):
         self.assertEqual("MIT", loaded.tasks[0].license_spdx)
         self.assertEqual("7" * 64, loaded.tasks[0].license_evidence_sha256)
         self.assertEqual("8" * 64, loaded.tasks[0].authoring_policy_sha256)
+        self.assertEqual(("parser_test.go",), loaded.tasks[0].public_reproduction_test_paths)
+        self.assertEqual("6" * 64, loaded.tasks[0].reproduction_test_delta_sha256)
+
+    def test_public_reproduction_field_names_are_accepted(self) -> None:
+        value = assignment()
+        evidence = value["tasks"][0]["evidence"]  # type: ignore[index]
+        source = evidence["source_attestation"]
+        source["reproduction_test_delta_sha256"] = source.pop("test_delta_sha256")
+        definition = evidence["task_definition"]
+        definition["public_reproduction_test_paths"] = definition.pop(
+            "expected_hidden_test_paths"
+        )
+        sha = self.write(value)
+        loaded = load_assignment(
+            self.path, expected_controller="instance-01", expected_sha256=sha
+        )
+        self.assertEqual(("parser_test.go",), loaded.tasks[0].public_reproduction_test_paths)
 
     def test_prompt_must_not_leak_internal_controls(self) -> None:
         value = assignment()

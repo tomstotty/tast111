@@ -123,7 +123,7 @@ class WorkflowRecoveryTests(unittest.TestCase):
         recovered = self.store.reconcile(
             self.record.workflow_id, "slot-01"
         )
-        self.assertEqual("solver_execute", recovered.current_stage)
+        self.assertEqual("calibrating", recovered.current_stage)
         self.assertEqual("run_script", recovered.next_action)
 
     def test_unknown_cli_result_is_terminal_for_original_attempt(self) -> None:
@@ -144,7 +144,7 @@ class WorkflowRecoveryTests(unittest.TestCase):
         self.assertEqual("authorize_new_attempt", recovered.next_action)
         self.assertEqual(1, recovered.cli_invocations)
         failure = json.loads(
-            (self.directory / "stages" / "01-solver_execute.failed.json").read_text(
+            (self.directory / "stages" / "02-solver_execute.failed.json").read_text(
                 encoding="utf-8"
             )
         )
@@ -176,7 +176,7 @@ class WorkflowRecoveryTests(unittest.TestCase):
         self.assertEqual(f"{self.record.workflow_id}-attempt-002", fresh.workflow_id)
         self.assertEqual("ready", fresh.status)
         self.assertEqual(0, fresh.cli_invocations)
-        old_failure = self.directory / "stages" / "01-solver_execute.failed.json"
+        old_failure = self.directory / "stages" / "02-solver_execute.failed.json"
         authorization_path = self.directory / "retry-authorization.json"
         new_state = json.loads(
             (self.root / fresh.workflow_id / "state.json").read_text(encoding="utf-8")
@@ -208,12 +208,12 @@ class WorkflowRecoveryTests(unittest.TestCase):
             self.store.advance(self.record.workflow_id, "slot-01", crash_cli)
         self.store.reconcile(self.record.workflow_id, "slot-01")
 
-        current_failure = self.directory / "stages" / "01-solver_execute.failed.json"
-        historical_failure = self.directory / "stages" / "02-solver_execute.failed.json"
+        current_failure = self.directory / "stages" / "02-solver_execute.failed.json"
+        historical_failure = self.directory / "stages" / "01-solver_execute.failed.json"
         current_failure.replace(historical_failure)
         state_path = self.directory / "state.json"
         state = json.loads(state_path.read_text(encoding="utf-8"))
-        state["stage_index"] = 2
+        state["stage_index"] = 1
         state_path.write_text(
             json.dumps(state, ensure_ascii=False, indent=2) + "\n", encoding="utf-8"
         )

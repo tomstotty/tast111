@@ -20,6 +20,7 @@ from pathlib import Path, PurePosixPath
 from typing import Any, Callable, Mapping
 
 from .assignment import TaskDefinition
+from .container import verify_docker_tree
 from .delivery import export_delivery, verify_result_from_evidence
 from .instance import InstanceConfig
 from .publication import PublicationRequest, PublicationReceipt, publish_clean_branch
@@ -234,6 +235,7 @@ class ProductionPipeline:
         rollout_attestor: Callable[..., dict[str, Any]] = attest_raw_rollout,
         publisher: Callable[[PublicationRequest], PublicationReceipt] = publish_clean_branch,
         delivery_exporter: Callable[..., dict[str, Any]] = export_delivery,
+        container_verifier: Callable[..., dict[str, Any]] = verify_docker_tree,
         go_version_reader: Callable[[], str] = _default_go_version,
         patch_reader: Callable[[Path], bytes] = _git_patch,
         allow_local_repository: bool = False,
@@ -274,6 +276,7 @@ class ProductionPipeline:
         self.rollout_attestor = rollout_attestor
         self.publisher = publisher
         self.delivery_exporter = delivery_exporter
+        self.container_verifier = container_verifier
         self.go_version_reader = go_version_reader
         self.patch_reader = patch_reader
         self.allow_local_repository = allow_local_repository
@@ -409,10 +412,12 @@ class ProductionPipeline:
             repo_url=self.task.repository,
             base_commit=self.task.base_commit,
             fix_commit=self.task.fix_commit,
-            c_only_test_paths=self.task.expected_hidden_test_paths,
-            test_delta_sha256=self.task.test_delta_sha256,
+            c_only_test_paths=self.task.public_reproduction_test_paths,
+            test_delta_sha256=self.task.reproduction_test_delta_sha256,
             prompt_sha256=self.task.prompt_sha256,
             commands_sha256=self.task.commands_sha256,
+            reproduction_working_directory=self.task.verification.working_directory,
+            reproduction_target_command=self.task.verification.target[0],
         )
         target = self.source_attempt / "materialized-source"
         if target.exists():
@@ -444,15 +449,15 @@ class ProductionPipeline:
             or manifest_candidate.get("commands_sha256") != self.task.commands_sha256
         ):
             raise PipelineError("来源物化产物未绑定当前冻结题目")
-        overlay = self.work_attempt / "hidden-overlay"
+        overlay = self.work_attempt / "public-reproduction-tests"
         if overlay.exists():
             shutil.rmtree(overlay)
         overlay.mkdir()
         overlay_files: dict[str, str] = {}
-        for relative in self.task.expected_hidden_test_paths:
+        for relative in self.task.public_reproduction_test_paths:
             source_file = source.gold.joinpath(*PurePosixPath(relative).parts)
             if not source_file.is_file() or _is_link_or_reparse(source_file):
-                raise PipelineError("Windows v2 不接收 C 删除隐藏验证文件的候选")
+                raise PipelineError("Windows v2 不接收 C 删除公开复现测试文件的候选")
             destination = overlay.joinpath(*PurePosixPath(relative).parts)
             destination.parent.mkdir(parents=True, exist_ok=True)
             shutil.copyfile(source_file, destination)
@@ -463,8 +468,9 @@ class ProductionPipeline:
             "solver_root": _relative_to(self.instance_root, source.solver, "solver"),
             "baseline_root": _relative_to(self.instance_root, source.baseline, "baseline"),
             "gold_root": _relative_to(self.instance_root, source.gold, "gold"),
-            "hidden_overlay_root": _relative_to(self.instance_root, overlay, "hidden overlay"),
-            "hidden_overlay_files": overlay_files,
+            "public_test_root": _relative_to(self.instance_root, overlay, "public tests"),
+            "public_test_files": overlay_files,
+            "dockerfile": manifest_value.get("dockerfile"),
             "prompt_path": _relative_to(self.instance_root, prompt, "prompt"),
             "prompt_sha256": self.task.prompt_sha256,
         })
@@ -482,7 +488,23 @@ class ProductionPipeline:
         )
         if calibration.get("accepted") is not True or calibration.get("repeat_required") != 2:
             raise PipelineError("两次基线/金标校准未接受")
-        self._write_artifact("calibrating", {"calibration": calibration})
+        docker = {
+            "buggy": self.container_verifier(
+                _inside(self.instance_root, prepared["baseline_root"], "baseline"),
+                sample_id=self.task.sample_id,
+                phase="buggy",
+                expect_pass=False,
+            ),
+            "gold": self.container_verifier(
+                _inside(self.instance_root, prepared["gold_root"], "gold"),
+                sample_id=self.task.sample_id,
+                phase="gold",
+                expect_pass=True,
+            ),
+        }
+        if any(value.get("accepted") is not True for value in docker.values()):
+            raise PipelineError("Docker D 红/C 绿校准未接受")
+        self._write_artifact("calibrating", {"calibration": calibration, "docker": docker})
         return self._compact("calibrating")
 
     def _solver_execute(self, _record: WorkflowRecord) -> dict[str, Any]:
@@ -518,7 +540,7 @@ class ProductionPipeline:
             raise PipelineError("CLI 结果未完成或缺 session_id")
         candidate = _inside(self.instance_root, prepared["solver_root"], "candidate")
         hidden_overlay = _inside(
-            self.instance_root, prepared["hidden_overlay_root"], "hidden overlay"
+            self.instance_root, prepared["public_test_root"], "public tests"
         )
         verification = self.candidate_verifier(
             self.task,
@@ -530,6 +552,14 @@ class ProductionPipeline:
         )
         if verification.get("accepted") is not True or verification.get("repeat_required") != 2:
             raise PipelineError("候选两次验证未通过")
+        docker_candidate = self.container_verifier(
+            candidate,
+            sample_id=self.task.sample_id,
+            phase="candidate",
+            expect_pass=True,
+        )
+        if docker_candidate.get("accepted") is not True:
+            raise PipelineError("候选 Docker 绿灯验证未接受")
         run_dir = _inside(self.instance_root, solver_payload["run_dir"], "solver run")
         trajectory_capture = solver_result.get("artifacts", {}).get("trajectory")
         if not isinstance(trajectory_capture, dict):
@@ -553,7 +583,7 @@ class ProductionPipeline:
             expected_prompt=self.task.prompt,
             expected_session_id=solver_result["session_id"],
             changed_paths=changed_paths,
-            protected_paths=self.task.expected_hidden_test_paths,
+            protected_paths=self.task.public_reproduction_test_paths,
             reference_commit_shas=(self.task.base_commit, self.task.fix_commit),
         )
         patch_path = self.artifacts / "candidate.patch"
@@ -567,10 +597,10 @@ class ProductionPipeline:
         )
         hidden_overlay_manifest = _tree_manifest(
             hidden_overlay,
-            label="冻结隐藏验证树",
+            label="冻结公开复现测试树",
             ignore_git=False,
         )
-        frozen_overlay_files = prepared.get("hidden_overlay_files")
+        frozen_overlay_files = prepared.get("public_test_files")
         if (
             not isinstance(frozen_overlay_files, dict)
             or any(
@@ -581,17 +611,24 @@ class ProductionPipeline:
             )
             or hidden_overlay_manifest != frozen_overlay_files
         ):
-            raise PipelineError("checking 时冻结隐藏验证树已偏离 preparing 收据")
+            raise PipelineError("checking 时冻结公开复现测试树已偏离 preparing 收据")
         hidden_overlay_tree = _tree_binding(hidden_overlay_manifest)
+        public_bug_tree = _tree_binding(_tree_manifest(
+            _inside(self.instance_root, prepared["baseline_root"], "public bug tree"),
+            label="公开故障树",
+            ignore_git=True,
+        ))
         self._write_artifact("checking", {
             "verification": verification,
+            "docker_candidate": docker_candidate,
             "rollout_attestation": rollout,
             "trajectory_path": _relative_to(self.instance_root, trajectory, "trajectory"),
             "trajectory_sha256": _sha256_file(trajectory),
             "candidate_patch": _relative_to(self.instance_root, patch_path, "candidate patch"),
             "candidate_patch_sha256": _sha256_file(patch_path),
             "candidate_tree": candidate_tree,
-            "hidden_overlay_tree": hidden_overlay_tree,
+            "public_test_tree": hidden_overlay_tree,
+            "public_bug_tree": public_bug_tree,
         })
         bundle = {
             "schema_version": 1,
@@ -613,7 +650,8 @@ class ProductionPipeline:
             "verification": verification,
             "rollout_attestation": rollout,
             "candidate_tree": candidate_tree,
-            "hidden_overlay_tree": hidden_overlay_tree,
+            "public_test_tree": hidden_overlay_tree,
+            "public_bug_tree": public_bug_tree,
         }
         bundle["bundle_content_sha256"] = _sha256_bytes(_canonical(bundle))
         _atomic_json(self.artifacts / "review-bundle.json", bundle)
@@ -691,14 +729,15 @@ class ProductionPipeline:
         return trajectory
 
     def _require_current_publication_input_bindings(self) -> tuple[Path, Path]:
-        """Recompute both trees reviewed by the controller before publishing."""
+        """Recompute the reviewed public bug tree and reproduction tests."""
 
         prepared = self._load_artifact("preparing")["payload"]
         checking = self._load_artifact("checking")["payload"]
         bundle = self._review_bundle()
         candidate = _inside(self.instance_root, prepared["solver_root"], "candidate")
+        public_bug = _inside(self.instance_root, prepared["baseline_root"], "public bug tree")
         hidden_overlay = _inside(
-            self.instance_root, prepared["hidden_overlay_root"], "hidden overlay"
+            self.instance_root, prepared["public_test_root"], "public tests"
         )
 
         candidate_binding = _tree_binding(
@@ -716,31 +755,40 @@ class ProductionPipeline:
                 "发布前候选实现树与 checking 或 review bundle 绑定不一致"
             )
 
+        public_bug_binding = _tree_binding(_tree_manifest(
+            public_bug, label="公开故障树", ignore_git=True
+        ))
+        if (
+            checking.get("public_bug_tree") != public_bug_binding
+            or bundle.get("public_bug_tree") != public_bug_binding
+        ):
+            raise PipelineError("发布前公开故障树与 checking 或 review bundle 绑定不一致")
+
         overlay_manifest = _tree_manifest(
             hidden_overlay,
-            label="冻结隐藏验证树",
+            label="冻结公开复现测试树",
             ignore_git=False,
         )
         overlay_binding = _tree_binding(overlay_manifest)
-        frozen_overlay_files = prepared.get("hidden_overlay_files")
+        frozen_overlay_files = prepared.get("public_test_files")
         if (
             not isinstance(frozen_overlay_files, dict)
             or overlay_manifest != frozen_overlay_files
-            or checking.get("hidden_overlay_tree") != overlay_binding
-            or bundle.get("hidden_overlay_tree") != overlay_binding
+            or checking.get("public_test_tree") != overlay_binding
+            or bundle.get("public_test_tree") != overlay_binding
         ):
             raise PipelineError(
-                "发布前冻结隐藏验证树与 preparing、checking 或 review bundle 绑定不一致"
+                "发布前冻结公开复现测试树与 preparing、checking 或 review bundle 绑定不一致"
             )
-        return candidate, hidden_overlay
+        return public_bug, hidden_overlay
 
     def _publishing(self, _record: WorkflowRecord) -> dict[str, Any]:
         self._accepted_review()
-        candidate, hidden_overlay = self._require_current_publication_input_bindings()
+        public_bug, public_tests = self._require_current_publication_input_bindings()
         receipt = self.publisher(PublicationRequest(
-            candidate_root=candidate,
-            hidden_overlay_root=hidden_overlay,
-            hidden_paths=self.task.expected_hidden_test_paths,
+            candidate_root=public_bug,
+            hidden_overlay_root=public_tests,
+            hidden_paths=self.task.public_reproduction_test_paths,
             remote_url=self.config.publication_remote,
             task_type=self.task.task_type,
             repo_slug=self.task.repo_slug,
@@ -796,6 +844,7 @@ class ProductionPipeline:
 
     def _exporting(self, _record: WorkflowRecord) -> dict[str, Any]:
         review = self._accepted_review()
+        prepared = self._load_artifact("preparing")["payload"]
         publication = self._load_artifact("publishing")["payload"]["publication"]
         checking = self._load_artifact("checking")["payload"]
         solver = self._load_artifact("solver-execute")["payload"]["result"]
@@ -804,9 +853,12 @@ class ProductionPipeline:
             evidence, instance_root=self.instance_root
         )
         checkout = f"C:\\GoTask\\{self.task.sample_id}"
+        dockerfile_name = f"{self.task.sample_id}_Dockerfile"
         command_lines = [
             f"git clone --branch {self.task.sample_id} --single-branch {self.config.publication_remote} {checkout}",
             f"Set-Location {checkout}",
+            f"docker build --pull=false --tag {self.task.sample_id} .",
+            f"docker run --rm {self.task.sample_id}",
             f"working_directory={self.task.verification.working_directory}",
         ]
         for category, commands in (
@@ -830,9 +882,12 @@ class ProductionPipeline:
                 else "other"
             ),
             "repo + setup": (
-                f"{repository}/commit/{self.task.base_commit}; "
+                f"{self.config.publication_remote}; branch={self.task.sample_id}; "
+                f"commit={publication['remote_sha']}; Dockerfile attachment={dockerfile_name}; "
                 f"git clone --branch {self.task.sample_id} --single-branch "
-                f"{self.config.publication_remote} {checkout}"
+                f"{self.config.publication_remote} {checkout}; "
+                f"docker build --pull=false --tag {self.task.sample_id} {checkout}; "
+                f"docker run --rm {self.task.sample_id}"
             ),
             "唯一性判断": "C、D、样本编号与仓库分配在冻结题库中唯一",
             "go_version": self.go_version_reader(),
@@ -859,6 +914,9 @@ class ProductionPipeline:
             row_json=row_path,
             evidence_json=evidence_path,
             trajectory_source=trajectory,
+            dockerfile_source=_inside(
+                self.instance_root, prepared["baseline_root"], "public bug tree"
+            ) / "Dockerfile",
             template_path=self.config.delivery_template,
             run_id=run_id,
             builder_path=self.config.delivery_builder,
@@ -869,8 +927,11 @@ class ProductionPipeline:
             receipt.get("sample_id") != self.task.sample_id
             or receipt.get("run_id") != run_id
             or receipt.get("trajectory_sha256") != checking["trajectory_sha256"]
+            or receipt.get("dockerfile_name") != dockerfile_name
+            or receipt.get("dockerfile_sha256")
+            != prepared.get("dockerfile", {}).get("sha256")
         ):
-            raise PipelineError("正式交付收据未绑定当前样本/轨迹")
+            raise PipelineError("正式交付收据未绑定当前样本、Dockerfile 或轨迹")
         self._write_artifact("exporting", {
             "delivery": receipt,
             "publication_remote_sha": publication["remote_sha"],

@@ -3,9 +3,9 @@
 模块只负责确定性文件准备，不运行测试，也不调用求解 CLI。它从冻结的真实
 候选生成三份互不共享的目录树：
 
-* ``solver``：D 的原始项目，并重建为仅含一个中性基线提交的 Git 仓库；
-* ``baseline``：D 加 C 中冻结的隐藏验证增量；
-* ``gold``：C 的完整源码树。
+* ``solver``：D 加冻结的公开复现测试，并重建为中性单提交 Git 仓库；
+* ``baseline``：与 solver 相同的 D 加公开复现测试，用于红灯校准；
+* ``gold``：C 的完整源码树，包含同一测试，用于绿灯校准。
 
 这里的目录分离是形式隔离，不是 OS 安全边界。所有模块自身产生的文件都位于
 调用方给出的实例根目录，路径中的符号链接、junction 和其他重解析点一律拒绝。
@@ -25,6 +25,8 @@ import uuid
 from dataclasses import dataclass
 from pathlib import Path, PurePosixPath
 from typing import Any, Iterable, Sequence
+
+from .container import install_dockerfile
 
 
 SHA40 = re.compile(r"^[0-9a-f]{40}$")
@@ -57,6 +59,8 @@ class FrozenSourceCandidate:
     test_delta_sha256: str
     prompt_sha256: str
     commands_sha256: str
+    reproduction_working_directory: str = "."
+    reproduction_target_command: str = "go test ./... -count=2"
 
 
 @dataclass(frozen=True)
@@ -232,15 +236,15 @@ def _cached_bare_mirror(
 
 def _validate_relative_path(value: str) -> str:
     if not isinstance(value, str) or not value or "\\" in value or "\x00" in value:
-        raise SourceError("隐藏验证路径必须是非空 POSIX 相对路径")
+        raise SourceError("公开复现测试路径必须是非空 POSIX 相对路径")
     pure = PurePosixPath(value)
     if pure.is_absolute() or pure.as_posix() != value or any(
         part in {"", ".", ".."} for part in pure.parts
     ):
-        raise SourceError(f"隐藏验证路径不安全: {value}")
+        raise SourceError(f"公开复现测试路径不安全: {value}")
     for component in pure.parts:
         if component.casefold() == ".git":
-            raise SourceError("隐藏验证路径不得进入 .git")
+            raise SourceError("公开复现测试路径不得进入 .git")
         if component.endswith((" ", ".")) or any(
             character in '<>:"|?*' or ord(character) < 32
             for character in component
@@ -286,13 +290,13 @@ def _validate_candidate(
         raise SourceError("c_only_test_paths 必须是非空冻结元组")
     paths = tuple(_validate_relative_path(path) for path in candidate.c_only_test_paths)
     if len({_windows_key(path) for path in paths}) != len(paths):
-        raise SourceError("隐藏验证路径存在重复或 Windows 大小写冲突")
+        raise SourceError("公开复现测试路径存在重复或 Windows 大小写冲突")
     if paths != tuple(sorted(paths, key=_windows_key)):
         raise SourceError("c_only_test_paths 必须按 Windows 规范键排序后冻结")
     if any(not _is_hidden_validation_path(path) for path in paths):
-        raise SourceError("隐藏增量只能包含 *_test.go 或 testdata 下的文件")
+        raise SourceError("公开复现测试增量只能包含 *_test.go 或 testdata 下的文件")
     if not any(path.casefold().endswith("_test.go") for path in paths):
-        raise SourceError("隐藏增量至少要包含一个 Go 测试文件")
+        raise SourceError("公开复现测试增量至少要包含一个 Go 测试文件")
     return repository, paths
 
 
@@ -537,7 +541,7 @@ def _remove_tree(boundary: Path, path: Path) -> None:
     shutil.rmtree(target, onerror=make_writable)
 
 
-def _copy_hidden_delta(
+def _copy_reproduction_tests(
     baseline: Path,
     gold: Path,
     paths: tuple[str, ...],
@@ -549,18 +553,18 @@ def _copy_hidden_delta(
         before = d_files.get(relative)
         after = c_files.get(relative)
         if before == after:
-            raise SourceError(f"冻结的隐藏验证文件在 C 与 D 间没有变化: {relative}")
+            raise SourceError(f"冻结的公开复现测试在 C 与 D 间没有变化: {relative}")
         target = baseline.joinpath(*PurePosixPath(relative).parts)
         if after is None:
             if not target.is_file():
-                raise SourceError(f"D 中缺少待删除的隐藏验证文件: {relative}")
+                raise SourceError(f"D 中缺少待删除的公开复现测试: {relative}")
             target.unlink()
             status = "deleted"
         else:
             source = gold.joinpath(*PurePosixPath(relative).parts)
             target.parent.mkdir(parents=True, exist_ok=True)
             if target.exists() and not target.is_file():
-                raise SourceError(f"隐藏增量与 D 的目录结构冲突: {relative}")
+                raise SourceError(f"公开复现测试与 D 的目录结构冲突: {relative}")
             shutil.copyfile(source, target)
             status = "added" if before is None else "modified"
         details.append({
@@ -686,7 +690,7 @@ def materialize_source(
     repository_cache_root: Path | str | None = None,
     instance_boundary: Path | str | None = None,
 ) -> SourceArtifacts:
-    """校验 C/D 与冻结隐藏增量，并原子发布三份目录树。"""
+    """校验 C/D 与冻结公开复现测试，并原子发布三份目录树。"""
 
     root = _assert_instance_root(Path(instance_root))
     boundary = (
@@ -779,9 +783,9 @@ def materialize_source(
             path for path in changed_paths if _is_hidden_validation_path(path)
         }
         if not changed_validation or not changed_validation.issubset(set(hidden_paths)):
-            raise SourceError("冻结清单必须覆盖 C 相对 D 的全部测试与 testdata 变化")
+            raise SourceError("冻结清单必须覆盖 C 相对 D 的全部公开复现测试与 testdata 变化")
         if any(path not in changed_paths for path in hidden_paths):
-            raise SourceError("冻结隐藏验证清单包含 C/D 间未变化的文件")
+            raise SourceError("冻结公开复现测试清单包含 C/D 间未变化的文件")
         delta = _run_git(
             git,
             [
@@ -793,7 +797,7 @@ def materialize_source(
             environment=environment,
         )
         if not delta or _sha256_bytes(delta) != candidate.test_delta_sha256:
-            raise SourceError("C-only 隐藏验证增量与冻结 SHA256 不一致")
+            raise SourceError("公开复现测试增量与冻结 SHA256 不一致")
 
         solver = staging / "solver"
         baseline = staging / "baseline"
@@ -812,8 +816,16 @@ def materialize_source(
 
         d_files = _file_manifest(solver)
         c_files = _file_manifest(gold)
-        hidden_details = _copy_hidden_delta(
+        reproduction_details = _copy_reproduction_tests(
             baseline, gold, hidden_paths, d_files, c_files
+        )
+        # Task Agent and the public repository both see the exact same frozen
+        # reproduction tests.  Product changes from C remain confined to gold.
+        _copy_reproduction_tests(solver, gold, hidden_paths, d_files, c_files)
+        dockerfile = install_dockerfile(
+            (solver, baseline, gold),
+            working_directory=candidate.reproduction_working_directory,
+            target_command=candidate.reproduction_target_command,
         )
         solver_git = _sanitize_solver_repository(
             solver,
@@ -823,8 +835,19 @@ def materialize_source(
             forbidden_shas=(candidate.base_commit, candidate.fix_commit),
         )
         solver_files = _file_manifest(solver, exclude_git=True)
-        if solver_files != d_files:
-            raise SourceError("重建 Git 基线时改变了 D 工作树")
+        expected_solver_files = dict(d_files)
+        for relative in hidden_paths:
+            fixed = c_files.get(relative)
+            if fixed is None:
+                expected_solver_files.pop(relative, None)
+            else:
+                expected_solver_files[relative] = fixed
+        expected_solver_files["Dockerfile"] = dockerfile["sha256"]
+        expected_solver_files = dict(
+            sorted(expected_solver_files.items(), key=lambda item: _windows_key(item[0]))
+        )
+        if solver_files != expected_solver_files:
+            raise SourceError("重建 Git 基线时改变了 D + 公开复现测试 + Dockerfile 工作树")
         baseline_files = _file_manifest(baseline)
         gold_files = _file_manifest(gold)
         _remove_tree(staging, runtime)
@@ -837,6 +860,8 @@ def materialize_source(
             "test_delta_sha256": candidate.test_delta_sha256,
             "prompt_sha256": candidate.prompt_sha256,
             "commands_sha256": candidate.commands_sha256,
+            "reproduction_working_directory": candidate.reproduction_working_directory,
+            "reproduction_target_command": candidate.reproduction_target_command,
         }
         manifest_value = {
             "schema_version": 1,
@@ -853,10 +878,13 @@ def materialize_source(
                 "mode": "instance-bare-mirror" if mirror_is_cached else "per-task-clone",
                 "cache_hit": mirror_cache_hit,
             },
-            "hidden_validation": {
+            "public_reproduction_tests": {
                 "delta_sha256": candidate.test_delta_sha256,
-                "files": hidden_details,
+                "files": reproduction_details,
+                "visible_to_task_agent": True,
+                "published_with_buggy_source": True,
             },
+            "dockerfile": dockerfile,
             "isolation": {
                 "mode": "filesystem-copy",
                 "platform": "windows",
@@ -872,13 +900,13 @@ def materialize_source(
                     "files": solver_files,
                     "worktree_sha256": _sha256_bytes(_canonical_bytes(solver_files)),
                     "git": solver_git,
-                    "contains_hidden_validation_delta": False,
+                    "contains_public_reproduction_tests": True,
                 },
                 "baseline": {
                     "relative_path": "baseline",
                     "files": baseline_files,
                     "worktree_sha256": _sha256_bytes(_canonical_bytes(baseline_files)),
-                    "contains_hidden_validation_delta": True,
+                    "contains_public_reproduction_tests": True,
                 },
                 "gold": {
                     "relative_path": "gold",

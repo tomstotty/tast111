@@ -44,6 +44,12 @@ class DeliveryTests(unittest.TestCase):
             b'{"type":"session_meta","payload":{"id":"019ff000-0000-7000-8000-000000000001"}}\r\n'
             b'{"type":"event_msg","payload":{"type":"task_complete"}}\n'
         )
+        self.dockerfile = self.instance / "work" / "Dockerfile"
+        self.dockerfile.write_text(
+            "FROM golang:1.25\nWORKDIR /workspace\nCOPY . .\nRUN go mod download\n"
+            "CMD [\"sh\", \"-lc\", \"go test ./... -count=2\"]\n",
+            encoding="utf-8",
+        )
         self.cwd = r"C:\work\sample"
         self.target = "go test . -race -count=2 -run '^TestReadError$'"
         self.regression = "go test ./... -race -count=2"
@@ -113,7 +119,11 @@ class DeliveryTests(unittest.TestCase):
             "session_id": "019ff000-0000-7000-8000-000000000001",
             "Task_type": "bugfix",
             "Bug_category": "error",
-            "repo + setup": "https://github.com/example/sample/commit/0123abcd0123abcd0123abcd0123abcd0123abcd; Windows clone to the target directory",
+            "repo + setup": (
+                "https://github.com/example/sample/commit/0123abcd0123abcd0123abcd0123abcd0123abcd; "
+                "attachment=bugfix_sample_001_Dockerfile; "
+                "docker build -t bugfix_sample_001 .; docker run --rm bugfix_sample_001"
+            ),
             "唯一性判断": "base commit and repository are unique",
             "go_version": "go1.25.1 windows/amd64",
             "repro_determinism": "deterministic",
@@ -122,7 +132,9 @@ class DeliveryTests(unittest.TestCase):
             "verify_cmds": (
                 f"cwd={self.cwd}\n"
                 f"target: {self.target}\n"
-                f"regression: {self.regression}"
+                f"regression: {self.regression}\n"
+                "docker build -t bugfix_sample_001 .\n"
+                "docker run --rm bugfix_sample_001"
             ),
             "gold_root_cause": "reader.go 的 ReadAll 吞掉了迭代器返回的错误，导致失败输入被当作完整结果。",
             "gold_patch": "https://github.com/example/sample/commit/" + "a" * 40,
@@ -172,6 +184,7 @@ class DeliveryTests(unittest.TestCase):
             row_json=self.row_path,
             evidence_json=self.evidence_path,
             trajectory_source=self.trajectory,
+            dockerfile_source=self.dockerfile,
             template_path=self.template,
             run_id="run-001",
         )
@@ -192,7 +205,9 @@ class DeliveryTests(unittest.TestCase):
 
         self.assertEqual(1, run.call_count)
         formal_trajectory = self.instance / "delivery" / self.row["trajectory"]
+        formal_dockerfile = self.instance / "delivery" / "bugfix_sample_001_Dockerfile"
         self.assertEqual(self.trajectory.read_bytes(), formal_trajectory.read_bytes())
+        self.assertEqual(self.dockerfile.read_bytes(), formal_dockerfile.read_bytes())
         self.assertTrue((self.instance / "delivery" / WORKBOOK_NAME).is_file())
         receipt_path = Path(str(receipt["receipt_path"]))
         self.assertTrue(receipt_path.is_file())
@@ -210,6 +225,7 @@ class DeliveryTests(unittest.TestCase):
                 [
                     self.instance / "delivery" / WORKBOOK_NAME,
                     formal_trajectory,
+                    formal_dockerfile,
                 ]
             ),
         )

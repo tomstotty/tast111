@@ -23,7 +23,7 @@ maintenance --begin-run--> running --finish-run(summary)--> maintenance
 ## 自动推进
 
 ```text
-preparing -> solver_execute -> calibrating -> checking -> attention
+preparing -> calibrating -> solver_execute -> checking -> attention
                                                    ├─ reject -> rejected
                                                    └─ accept -> publishing
                                                                -> exporting
@@ -49,12 +49,13 @@ worker 完成全部确定性阶段。控制器被 heartbeat 唤醒后先读 mode
 ## 任务与验证
 
 - 离线清单冻结 1000 个真实 C/D 缺陷，并绑定许可证、历史排除项、Windows 预筛和仓库级分片。
-- 解题工作区来自 D，保留 D 全部原测试；C 的测试差分在独立校准和候选验证中注入。
+- 解题工作区是 `D + 公开复现测试 + Dockerfile`；公开测试从任务开始即可查看，但属于保护路径。
 - 同一实例复用仓库 bare mirror；出题预筛后先执行唯一 CLI，真实 D/C 两次校准仍在候选检查前完成。
 - 提示词发送前本地验证正确的 Codex CLI、模型工具元数据和原生补丁入口，环境失败不消费调用。
 - 每个实例使用独立的 `cli-profile/.codex`；Task Agent 不继承桌面 Codex 的 session、Skills、插件、MCP 或项目配置。solver 只从该目录采集原始 rollout，并对 Skills/共享 profile 泄漏 fail closed。
-- 每条目标、单元、存在的集成入口和回归命令真实运行 2 次；交付写真实日志结果。
-- 接受样本创建新分支、远端回读，并把十八字段工作簿和原始 session JSONL 写入本实例交付目录。
+- 每条目标、单元、存在的集成入口和回归命令真实运行 2 次；Docker 额外证明 D 可复现、C 和候选可通过。
+- 接受样本发布的是缺陷态 `D + 公开复现测试 + Dockerfile`，候选修复不进入公开仓库。
+- 正式交付包含十八字段工作簿、每题 Dockerfile 附件和原始 session JSONL；完整契约见 [new_wf.md](../new_wf.md)。
 
 ## 入口
 

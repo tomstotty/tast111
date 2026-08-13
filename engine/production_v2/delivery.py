@@ -316,6 +316,9 @@ def _validate_verify_commands(value: str, evidence: Mapping[str, Any]) -> None:
             raise DeliveryError("verify_cmds 未完整包含修复后实际验证命令")
         if record["cwd"] not in value:
             raise DeliveryError("verify_cmds 未声明实际验证工作目录")
+    lowered = value.casefold()
+    if "docker build" not in lowered or "docker run" not in lowered:
+        raise DeliveryError("verify_cmds 必须包含 Dockerfile 的 build 和 run 命令")
 
 
 def validate_row(
@@ -361,6 +364,12 @@ def validate_row(
         raise DeliveryError("gold_patch 必须是上游修复 commit C 的完整 GitHub URL")
     if ordered["trajectory"] != trajectory_name:
         raise DeliveryError("trajectory 字段必须是当前原始会话文件名")
+    dockerfile_name = f"{sample_id}_Dockerfile"
+    setup = ordered["repo + setup"].casefold()
+    if dockerfile_name.casefold() not in setup:
+        raise DeliveryError("repo + setup 必须声明正式 Dockerfile 附件名")
+    if "docker build" not in setup or "docker run" not in setup:
+        raise DeliveryError("repo + setup 必须包含 Docker 构建和复现命令")
     if ordered["verify_result"] != verify_result:
         raise DeliveryError("verify_result 必须与原始 stdout 证据生成的摘要完全一致")
     _validate_verify_commands(ordered["verify_cmds"], evidence)
@@ -425,17 +434,18 @@ def export_delivery(
     row_json: Path,
     evidence_json: Path,
     trajectory_source: Path,
+    dockerfile_source: Path,
     template_path: Path,
     run_id: str,
     builder_path: Path | None = None,
     node_executable: str = "node",
     artifact_tool_node_modules: Path | None = None,
 ) -> dict[str, Any]:
-    """Append one evidence-bound row and publish its raw session trajectory.
+    """Append one evidence-bound row, raw trajectory and Dockerfile attachment.
 
-    The formal directory contains only the cumulative workbook and raw JSONL
-    files.  The one receipt for this export lives below the instance's state
-    root, keeping control metadata out of the user's delivery bundle.
+    The formal directory contains the cumulative workbook, one Dockerfile
+    attachment per sample, and the raw JSONL files.  The receipt lives below
+    the instance's state root, keeping control metadata out of the bundle.
     """
 
     instance = instance_root.resolve(strict=True)
@@ -446,12 +456,17 @@ def export_delivery(
     row_source = _require_within(row_json, instance, "row JSON")
     evidence_source = _require_within(evidence_json, instance, "evidence JSON")
     trajectory = _require_within(trajectory_source, instance, "trajectory")
+    dockerfile = _require_within(dockerfile_source, instance, "Dockerfile")
     template = _require_within(template_path, instance, "delivery template")
     _require_regular_file(trajectory, "trajectory")
+    _require_regular_file(dockerfile, "Dockerfile")
     _require_regular_file(template, "delivery template")
     if trajectory.stat().st_size == 0:
         raise DeliveryError("原始 CLI session JSONL 不能为空")
     trajectory_bytes = trajectory.read_bytes()
+    dockerfile_bytes = dockerfile.read_bytes()
+    if not dockerfile_bytes.startswith(b"FROM golang:"):
+        raise DeliveryError("Dockerfile 附件必须使用锁定的官方 Go 基础镜像")
     row = _load_object(row_source, "row JSON")
     evidence = _load_object(evidence_source, "verification evidence")
     verify_result, normalized_evidence = verify_result_from_evidence(
@@ -461,6 +476,7 @@ def export_delivery(
     if not isinstance(sample_value, str) or not SAMPLE_ID.fullmatch(sample_value):
         raise DeliveryError("row JSON 中 Sample_id 无效")
     trajectory_name = f"{sample_value}_{run_id}_trajectory.jsonl"
+    dockerfile_name = f"{sample_value}_Dockerfile"
     if len(trajectory_name) > 255:
         raise DeliveryError("trajectory 文件名过长")
     ordered_row = validate_row(
@@ -473,6 +489,7 @@ def export_delivery(
         raise DeliveryError("session_id 字段与原始 CLI session JSONL 不一致")
     row_sha256 = _sha256_bytes(_canonical_json(ordered_row))
     trajectory_sha256 = _sha256_file(trajectory)
+    dockerfile_sha256 = _sha256_file(dockerfile)
 
     delivery_root = instance / "delivery"
     state_root = instance / "state" / "delivery-receipts" / sample_value / run_id
@@ -493,6 +510,7 @@ def export_delivery(
         and existing_receipt.get("run_id") == run_id
         and existing_receipt.get("row_sha256") == row_sha256
         and existing_receipt.get("trajectory_sha256") == trajectory_sha256
+        and existing_receipt.get("dockerfile_sha256") == dockerfile_sha256
     ):
         raise DeliveryError("已有 delivery receipt 与本次输入不一致")
 
@@ -517,11 +535,13 @@ def export_delivery(
     staged_row = stage / "row.json"
     staged_workbook = stage / WORKBOOK_NAME
     staged_trajectory = stage / trajectory_name
+    staged_dockerfile = stage / dockerfile_name
     backup_workbook = stage / ".workbook-before.xlsx"
     shutil.copyfile(base_workbook, staged_base)
     row_bytes = json.dumps(ordered_row, ensure_ascii=False, indent=2).encode("utf-8") + b"\n"
     staged_row.write_bytes(row_bytes)
     shutil.copyfile(trajectory, staged_trajectory)
+    shutil.copyfile(dockerfile, staged_dockerfile)
     if staged_trajectory.read_bytes() != trajectory_bytes:
         shutil.rmtree(stage, ignore_errors=True)
         raise DeliveryError("trajectory 未能逐字节复制到 staging")
@@ -532,8 +552,10 @@ def export_delivery(
         node_executable, builder, staged_base, staged_row, staged_workbook
     )
     published_trajectory = False
+    published_dockerfile = False
     workbook_replaced = False
     formal_trajectory = delivery_root / trajectory_name
+    formal_dockerfile = delivery_root / dockerfile_name
     try:
         completed = subprocess.run(
             command,
@@ -578,6 +600,11 @@ def export_delivery(
                 or _sha256_file(formal_trajectory) != trajectory_sha256
             ):
                 raise DeliveryError("已签收 sample 的 trajectory 已缺失或漂移")
+            if (
+                not formal_dockerfile.is_file()
+                or _sha256_file(formal_dockerfile) != dockerfile_sha256
+            ):
+                raise DeliveryError("已签收 sample 的 Dockerfile 附件已缺失或漂移")
             return {
                 **existing_receipt,
                 "idempotent": True,
@@ -590,12 +617,20 @@ def export_delivery(
         else:
             os.replace(staged_trajectory, formal_trajectory)
             published_trajectory = True
+        if formal_dockerfile.exists():
+            if not formal_dockerfile.is_file() or _sha256_file(formal_dockerfile) != dockerfile_sha256:
+                raise DeliveryError("同名正式 Dockerfile 已存在且字节不一致")
+        else:
+            os.replace(staged_dockerfile, formal_dockerfile)
+            published_dockerfile = True
         os.replace(staged_workbook, formal_workbook)
         workbook_replaced = True
         if _sha256_file(formal_workbook) != workbook_after_sha256:
             raise DeliveryError("正式工作簿原子替换后摘要不一致")
         if _sha256_file(formal_trajectory) != trajectory_sha256:
             raise DeliveryError("正式 trajectory 与原始 CLI session 字节不一致")
+        if _sha256_file(formal_dockerfile) != dockerfile_sha256:
+            raise DeliveryError("正式 Dockerfile 与发布树字节不一致")
 
         receipt: dict[str, Any] = {
             "schema_version": 1,
@@ -603,11 +638,13 @@ def export_delivery(
             "run_id": run_id,
             "workbook_name": WORKBOOK_NAME,
             "trajectory_name": trajectory_name,
+            "dockerfile_name": dockerfile_name,
             "template_sha256": template_sha256,
             "workbook_before_sha256": workbook_before_sha256,
             "workbook_after_sha256": workbook_after_sha256,
             "row_sha256": row_sha256,
             "trajectory_sha256": trajectory_sha256,
+            "dockerfile_sha256": dockerfile_sha256,
             "verification_evidence_sha256": _sha256_bytes(
                 _canonical_json(normalized_evidence)
             ),
@@ -628,6 +665,8 @@ def export_delivery(
                 formal_workbook.unlink(missing_ok=True)
         if published_trajectory:
             formal_trajectory.unlink(missing_ok=True)
+        if published_dockerfile:
+            formal_dockerfile.unlink(missing_ok=True)
         raise
     finally:
         shutil.rmtree(stage, ignore_errors=True)

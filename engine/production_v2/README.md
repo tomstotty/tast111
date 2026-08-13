@@ -12,12 +12,12 @@
 ## 模块
 
 - `inventory.py` / `assignment.py`：离线 1000 题清单、历史排除与许可证策略、实例静态分片。
-- `source.py`：复用实例内 bare mirror，核对 C/D 与测试差分，生成 solver、baseline 和 gold 副本。
+- `source.py` / `container.py`：核对 C/D 与公开复现测试差分，生成 solver、baseline、gold 和一致 Dockerfile。
 - `runner.py` / `verification.py`：执行真实 `go test -json -count=2` 并保留证据。
 - `solver.py`：一次 Windows Codex CLI 调用、claim 和原始 session 捕获。
 - `rollout.py` / `trajectory.py`：原始轨迹协议与客观事实摘要。
 - `workflow.py` / `worker.py`：可恢复文件状态机、自动阶段推进和 attention。
-- `publication.py` / `delivery.py`：洁净发布、远端回读、十八字段与原始轨迹交付。
+- `publication.py` / `delivery.py`：发布缺陷复现树并远端回读，交付十八字段、Dockerfile 附件与原始轨迹。
 
 ## worker 流程
 
@@ -28,7 +28,7 @@ prepare -> solver -> calibrate -> check -> controller attention
 
 每个 tick 最多处理一道题。控制器不逐阶段调用模块，只通过实例 CLI 做 mode/status、wake、
 decision 与两态转换。脚本完成客观工作；轨迹质量留在 attention 由控制器判断。
-出题阶段已经完成 Windows 候选预筛；真实 D/C `-count=2` 校准在唯一 CLI 返回后、候选检查前执行。
+出题阶段已经完成 Windows 候选预筛；真实 D 红/C 绿和 Docker 校准在唯一 CLI 返回后、候选检查前执行。
 
 ## 实例目录
 

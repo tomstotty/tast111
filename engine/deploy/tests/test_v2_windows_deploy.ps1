@@ -167,7 +167,7 @@ try {
     [System.IO.Directory]::CreateDirectory($toolRoot) | Out-Null
     Write-Utf8Text -Path (Join-Path $toolRoot 'python.cmd') -Text ("@`"" + $realPython + "`" %*`r`n@exit /b %ERRORLEVEL%`r`n")
     Write-Utf8Text -Path (Join-Path $toolRoot 'node.cmd') -Text ("@`"" + $realNode + "`" %*`r`n@exit /b %ERRORLEVEL%`r`n")
-    foreach ($tool in @('git', 'go', 'codex')) {
+    foreach ($tool in @('git', 'go', 'docker', 'codex')) {
         Write-Utf8Text -Path (Join-Path $toolRoot ($tool + '.cmd')) -Text "@exit /b 0`r`n"
     }
     $env:PATH = $toolRoot
@@ -264,6 +264,7 @@ try {
     Assert-True (-not $doctorSuccess.Output.Contains($secret)) 'doctor leaked credential'
     $doctorJson = $doctorSuccess.Output | ConvertFrom-Json
     Assert-True ($doctorJson.tools.go.present -eq $true) 'go shim not found'
+    Assert-True ($doctorJson.tools.docker.present -eq $true) 'docker shim not found'
     Assert-True ($doctorJson.tools.node.present -eq $true) 'node shim not found'
     Assert-True ($doctorJson.checks.artifact_tool_resolvable -eq $true) 'artifact tool not resolved'
     Assert-True ($doctorJson.checks.assignment_valid -eq $true) 'assignment not validated'
@@ -489,6 +490,12 @@ try {
     Assert-True (-not $doctorWithoutGo.Output.Contains($secret)) 'failed doctor leaked credential'
     $missingGo = $doctorWithoutGo.Output | ConvertFrom-Json
     Assert-True ($missingGo.tools.go.present -eq $false) 'missing go evidence wrong'
+    Write-Utf8Text -Path (Join-Path $toolRoot 'go.cmd') -Text "@exit /b 0`r`n"
+    Remove-Item -LiteralPath (Join-Path $toolRoot 'docker.cmd') -Force
+    $doctorWithoutDocker = Invoke-IsolatedPowerShell -Script $launcher -ScriptArguments @('-Action', 'doctor')
+    Assert-True ($doctorWithoutDocker.ExitCode -ne 0) 'missing docker did not fail doctor'
+    $missingDocker = $doctorWithoutDocker.Output | ConvertFrom-Json
+    Assert-True ($missingDocker.tools.docker.present -eq $false) 'missing docker evidence wrong'
 
     # Required inputs are explicit; no empty assignment or template is synthesized.
     $failedMissingAssignment = Invoke-IsolatedPowerShell -Script $installer -ScriptArguments @(

@@ -93,10 +93,12 @@ func unchangedFour() {}
         for tree in (self.baseline, self.candidate, self.gold):
             tree.mkdir()
             (tree / "logic.go").write_text("package sample\n", encoding="utf-8")
-        (self.candidate / "bug_test.go").write_text(self.base_test, encoding="utf-8")
+        # The Task Agent baseline already includes the frozen public
+        # reproduction test, exactly as it will appear in the public repo.
+        (self.candidate / "bug_test.go").write_text(self.fixed_test, encoding="utf-8")
         (self.candidate / "testdata").mkdir()
         (self.candidate / "testdata" / "case.txt").write_text(
-            self.base_testdata, encoding="utf-8"
+            self.fixed_testdata, encoding="utf-8"
         )
         (self.candidate / ".gitignore").write_text(
             "new_hidden_test.go\n", encoding="utf-8"
@@ -179,7 +181,7 @@ func unchangedFour() {}
             all(call["working_directory"] == "core" for call in runner.calls)
         )
 
-    def test_existing_hidden_test_and_testdata_changes_are_replaced_in_disposable_copy(self) -> None:
+    def test_public_test_and_testdata_changes_are_rejected(self) -> None:
         candidate_test = self.base_test + "\nfunc TestSolverAddition() {}\n"
         candidate_testdata = self.base_testdata + "solver=addition\n"
         (self.candidate / "logic.go").write_text(
@@ -190,39 +192,16 @@ func unchangedFour() {}
             candidate_testdata, encoding="utf-8"
         )
 
-        class InspectingRunner(FakeRunner):
-            def run_repeated(inner_self, **kwargs: object) -> dict[str, object]:
-                source = Path(kwargs["source"])  # type: ignore[arg-type]
-                if len(inner_self.calls) >= 3:
-                    merged_test = (source / "bug_test.go").read_text(encoding="utf-8")
-                    merged_testdata = (source / "testdata" / "case.txt").read_text(
-                        encoding="utf-8"
-                    )
-                    self.assertIn("want := 2", merged_test)
-                    self.assertNotIn("TestSolverAddition", merged_test)
-                    self.assertIn("before=fixed", merged_testdata)
-                    self.assertNotIn("solver=addition", merged_testdata)
-                return super(InspectingRunner, inner_self).run_repeated(**kwargs)
-
-        runner = InspectingRunner(self.root)
-        receipt = run_verification_matrix(
-            task_with(
-                self.plan(), hidden=("bug_test.go", "testdata/case.txt")
-            ),
-            baseline_root=self.baseline,
-            candidate_root=self.candidate,
-            gold_root=self.gold,
-            runner=runner,  # type: ignore[arg-type]
-        )
-        self.assertTrue(receipt["accepted"])
-        self.assertEqual(
-            candidate_test,
-            (self.candidate / "bug_test.go").read_text(encoding="utf-8"),
-        )
-        self.assertEqual(
-            candidate_testdata,
-            (self.candidate / "testdata" / "case.txt").read_text(encoding="utf-8"),
-        )
+        with self.assertRaisesRegex(VerificationError, "受保护内容"):
+            run_verification_matrix(
+                task_with(
+                    self.plan(), hidden=("bug_test.go", "testdata/case.txt")
+                ),
+                baseline_root=self.baseline,
+                candidate_root=self.candidate,
+                gold_root=self.gold,
+                runner=FakeRunner(self.root),  # type: ignore[arg-type]
+            )
 
     def test_candidate_cannot_forge_c_added_hidden_file_even_when_gitignored(self) -> None:
         (self.baseline / "new_hidden_test.go").write_text(
@@ -238,7 +217,7 @@ func unchangedFour() {}
             "package sample\n\nfunc Fixed() bool { return true }\n", encoding="utf-8"
         )
 
-        with self.assertRaisesRegex(VerificationError, "新增隐藏验证路径"):
+        with self.assertRaisesRegex(VerificationError, "新增公开复现测试路径"):
             run_verification_matrix(
                 task_with(self.plan(), hidden=("new_hidden_test.go",)),
                 baseline_root=self.baseline,
@@ -253,7 +232,7 @@ func unchangedFour() {}
             "package sample\n\nfunc Fixed() bool { return true }\n", encoding="utf-8"
         )
 
-        with self.assertRaisesRegex(VerificationError, "删除了 D 中已有的隐藏验证文件"):
+        with self.assertRaisesRegex(VerificationError, "删除了公开复现测试文件"):
             run_verification_matrix(
                 task_with(self.plan()),
                 baseline_root=self.baseline,
@@ -262,7 +241,7 @@ func unchangedFour() {}
                 runner=FakeRunner(self.root),  # type: ignore[arg-type]
             )
 
-    def test_same_hunk_candidate_test_change_is_replaced_by_frozen_fix_file(self) -> None:
+    def test_same_hunk_candidate_test_change_is_rejected(self) -> None:
         (self.candidate / "bug_test.go").write_text(
             self.base_test.replace("want := 1", "want := 99"), encoding="utf-8"
         )
@@ -270,23 +249,14 @@ func unchangedFour() {}
             "package sample\n\nfunc Fixed() bool { return true }\n", encoding="utf-8"
         )
 
-        class InspectingRunner(FakeRunner):
-            def run_repeated(inner_self, **kwargs: object) -> dict[str, object]:
-                source = Path(kwargs["source"])  # type: ignore[arg-type]
-                if len(inner_self.calls) >= 3:
-                    hidden = (source / "bug_test.go").read_text(encoding="utf-8")
-                    self.assertIn("want := 2", hidden)
-                    self.assertNotIn("want := 99", hidden)
-                return super(InspectingRunner, inner_self).run_repeated(**kwargs)
-
-        receipt = run_verification_matrix(
-            task_with(self.plan()),
-            baseline_root=self.baseline,
-            candidate_root=self.candidate,
-            gold_root=self.gold,
-            runner=InspectingRunner(self.root),  # type: ignore[arg-type]
-        )
-        self.assertTrue(receipt["accepted"])
+        with self.assertRaisesRegex(VerificationError, "公开复现测试路径"):
+            run_verification_matrix(
+                task_with(self.plan()),
+                baseline_root=self.baseline,
+                candidate_root=self.candidate,
+                gold_root=self.gold,
+                runner=FakeRunner(self.root),  # type: ignore[arg-type]
+            )
 
     def test_baseline_that_is_not_two_of_two_red_fails_closed(self) -> None:
         runner = FakeRunner(self.root, fail_call=1)

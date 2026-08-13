@@ -4,11 +4,11 @@
 
 1. 来源与唯一性：公开 C、唯一父 D、许可证、全局 C/D 去重、Windows compatibility 与
    冻结 assignment 哈希一致。
-2. CLI 前输入：精确 D 工作区不含隐藏差分、金标和控制器资料；题面字节冻结且不泄露答案。
+2. CLI 前输入：精确 `D + 公开复现测试 + Dockerfile`，不含金标和控制器资料；题面字节冻结。
 3. 单次运行：一条题面、一个新 session、一次 CLI、一个 turn；原始 JSONL、stderr、最终
    回复和 patch 完整绑定，不续聊、不拼接。该门禁只验证客观身份与完整性，不评判轨迹质量。
-4. 真实测试：D 红、C 绿、候选绿，以及目标/单元/集成/回归均真实 2 次；并发题可用 `-race`。
-5. 发布交付：公开树卫生、分支 create-only、远端回读、十八字段与原始轨迹字节一致。
+4. 真实测试：D 红、C 绿、候选绿，以及 Docker build、D run 红、C/候选 run 绿。
+5. 发布交付：缺陷公开树、分支 create-only、远端回读、十八字段、Dockerfile 和原始轨迹一致。
 
 必要探索、失败后恢复、重复阅读、`git diff/status`、合理方案修正、工具次数和轨迹长度不属于
 脚本硬门禁。脚本可提供客观事实摘要，但探索必要性、修复合理性和最终陈述一致性只由控制器
@@ -22,9 +22,9 @@
 
 ## 洁净发布
 
-- 候选可按修复需要修改 D 中已有测试和 `testdata`，但独立验证与发布对 C 修改的同路径使用
-  冻结 C 版本覆盖；C 新增 hidden 不得由候选伪造或删除。
-- 发布树只由接受的产品源码、D 原测试和批准的 C 测试差分组成。
+- 候选不得修改、新增或删除测试、`testdata`、fixture、依赖锁定文件或 Dockerfile。
+- 发布树只由 D 的产品源码、D 原测试、批准的公开复现测试和根 Dockerfile 组成。
+- 候选产品修复和 C 的产品源码只用于内部验收，绝不进入公开树。
 - 只含正常源码、测试、构建文件、许可证和普通文档。
 - 不含上游 `.git`、题面、轨迹、金标、状态、控制器文件、内部路径或生产脚本。
 - 源码、注释、文档、提交标题/正文和作者信息不得出现生成工具身份或内部生产说明。
@@ -40,8 +40,8 @@
 
 - `Sample_id` 与分支名使用 `{task_type}_{library}_{sequence:03d}`；`Bug_id` 为 D 前 8 位。
 - `session_id` 来自唯一原始 session；`user_query` 是实际逐字发送的唯一题面。
-- `repo + setup` 写上游 D URL 与 Windows 可直接执行的仓库准备说明，不写 bash/setup.sh。
-- `verify_cmds` 包含目标和必要回归的工作目录、`-run`、`-race`（适用时）与 `-count=2`。
+- `repo + setup` 写正式 Repo/分支/提交、Dockerfile 附件名、clone、docker build/run 命令。
+- `verify_cmds` 包含 docker build/run，以及目标和必要回归的工作目录与 `-count=2`。
 - `gold_patch` 是上游完整 C commit URL。
 - `gold_root_cause` 是一句自然中文，完整包含问题文件/位置、函数或关键符号、失效机制。
 - `success_criteria` 用简短自然语言写可验证的通过条件。
@@ -49,7 +49,7 @@
 - `trajectory` 只写同目录安全文件名；文件必须是唯一 session JSONL 的逐字节副本。
 - `harness`、`generator_model` 按外部模板契约取值；不得由解题 CLI猜测或代写。
 
-每套实例维护自己的工作簿和轨迹平面目录。若最终需要总表，只能在四套产出终态后另做
+每套实例维护自己的工作簿、每题 Dockerfile 附件和轨迹平面目录。若最终需要总表，只能在四套产出终态后另做
 只读汇总，不能让生产 worker 共同写一个文件。
 
 ## 清理与完成

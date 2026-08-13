@@ -230,7 +230,7 @@ try {
     $node = Find-Tool -Name ([string]$config.runtime.node_executable)
     $toolStatus = [ordered]@{}
     $allToolsPresent = $true
-    foreach ($toolName in @('python', 'git', 'go', 'codex')) {
+    foreach ($toolName in @('python', 'git', 'go', 'docker', 'codex')) {
         $present = $null -ne (Find-Tool -Name $toolName)
         $toolStatus[$toolName] = [ordered]@{ present = $present }
         if (-not $present) {

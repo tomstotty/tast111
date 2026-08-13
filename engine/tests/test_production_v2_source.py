@@ -139,11 +139,15 @@ class WindowsSourceMaterializerTests(unittest.TestCase):
 
         self.assertIn("return 1", (artifacts.solver / "value.go").read_text())
         self.assertIn(
-            "TestExistingBefore",
+            "TestExistingAfter",
             (artifacts.solver / "existing_test.go").read_text(),
         )
-        self.assertFalse((artifacts.solver / "regression_test.go").exists())
-        self.assertFalse((artifacts.solver / "testdata" / "case.txt").exists())
+        self.assertTrue((artifacts.solver / "regression_test.go").is_file())
+        self.assertEqual(
+            "expected=2\n",
+            (artifacts.solver / "testdata" / "case.txt").read_text(),
+        )
+        self.assertTrue((artifacts.solver / "Dockerfile").is_file())
         self.assertTrue((artifacts.solver / "ignored.go").is_file())
 
         self.assertIn("return 1", (artifacts.baseline / "value.go").read_text())
@@ -166,8 +170,10 @@ class WindowsSourceMaterializerTests(unittest.TestCase):
         self.assertEqual(1, manifest["parent_verification"]["parent_count"])
         self.assertEqual(
             list(self.hidden_paths),
-            [item["path"] for item in manifest["hidden_validation"]["files"]],
+            [item["path"] for item in manifest["public_reproduction_tests"]["files"]],
         )
+        self.assertTrue(manifest["public_reproduction_tests"]["visible_to_task_agent"])
+        self.assertEqual("Dockerfile", manifest["dockerfile"]["path"])
         self.assertEqual(
             hashlib.sha256(artifacts.manifest.read_bytes()).hexdigest(),
             artifacts.manifest_sha256,

@@ -157,15 +157,22 @@ class PipelineTests(unittest.TestCase):
         for name in ("solver", "baseline", "gold"):
             (target / name).mkdir(parents=True)
             (target / name / "parser.go").write_text("package sample\n", encoding="utf-8")
-        (target / "gold" / "parser_test.go").write_text("package sample\n", encoding="utf-8")
+            (target / name / "Dockerfile").write_text(
+                "FROM golang:1.26\nWORKDIR /workspace\nCOPY . .\nRUN go mod download\n"
+                "CMD [\"sh\", \"-lc\", \"go test ./... -count=2\"]\n",
+                encoding="utf-8",
+            )
+            (target / name / "parser_test.go").write_text("package sample\n", encoding="utf-8")
         manifest = target / "artifact-manifest.json"
+        docker_sha = sha((target / "baseline" / "Dockerfile").read_bytes())
         manifest.write_text(json.dumps({
             "candidate": {
                 "base_commit": candidate.base_commit,
                 "fix_commit": candidate.fix_commit,
                 "prompt_sha256": candidate.prompt_sha256,
                 "commands_sha256": candidate.commands_sha256,
-            }
+            },
+            "dockerfile": {"path": "Dockerfile", "sha256": docker_sha},
         }), encoding="utf-8")
         return SourceArtifacts(target, target / "solver", target / "baseline", target / "gold", manifest, sha(manifest.read_bytes()))
 
@@ -207,13 +214,27 @@ class PipelineTests(unittest.TestCase):
         }
 
     @staticmethod
+    def container_verifier(_root: Path, *, phase: str, expect_pass: bool, **_: Any) -> dict[str, Any]:
+        expected = phase != "buggy"
+        if expect_pass != expected:
+            raise AssertionError("unexpected Docker phase expectation")
+        return {
+            "accepted": True,
+            "phase": phase,
+            "expectation": "pass" if expect_pass else "fail",
+            "dockerfile_sha256": "6" * 64,
+            "build": {"returncode": 0},
+            "run": {"returncode": 0 if expect_pass else 1},
+        }
+
+    @staticmethod
     def publisher(request: Any) -> PublicationReceipt:
         Path(request.receipt_path).write_text("{}", encoding="utf-8")
         return PublicationReceipt(
             1, "7" * 64, "8" * 64, "bugfix_sample_001", "9" * 40,
             "a" * 64, "b" * 64, "c" * 64, "c" * 64,
             {"parser_test.go": "d" * 64}, 2, "Go Task Maintainer",
-            "go-task-maintainer@users.noreply.github.com", "Fix repository behavior", 1, True,
+            "go-task-maintainer@users.noreply.github.com", "Reproduce repository bug", 1, True,
         )
 
     def delivery(self, **kwargs: Any) -> dict[str, Any]:
@@ -226,6 +247,8 @@ class PipelineTests(unittest.TestCase):
             "sample_id": self.task.sample_id,
             "run_id": kwargs["run_id"],
             "trajectory_sha256": sha(Path(kwargs["trajectory_source"]).read_bytes()),
+            "dockerfile_name": f"{self.task.sample_id}_Dockerfile",
+            "dockerfile_sha256": sha(Path(kwargs["dockerfile_source"]).read_bytes()),
             "receipt_path": str(self.delivery_receipt),
         }
 
@@ -238,6 +261,7 @@ class PipelineTests(unittest.TestCase):
             "source_materializer": self.source_materializer,
             "calibration_runner": self.calibration,
             "candidate_verifier": self.verification,
+            "container_verifier": self.container_verifier,
             "publisher": self.publisher,
             "delivery_exporter": self.delivery,
             "go_version_reader": lambda: "go1.26.0 windows/amd64",
@@ -277,7 +301,7 @@ class PipelineTests(unittest.TestCase):
 
         self.assertEqual("delivered", delivered.status)
         self.assertEqual(
-            ["solver_execute", "calibrating"], self.stage_calls[:2]
+            ["calibrating", "solver_execute"], self.stage_calls[:2]
         )
         self.assertTrue(self.delivery_receipt.is_file())
         self.assertFalse(pipeline.source_attempt.exists())
@@ -385,7 +409,7 @@ class PipelineTests(unittest.TestCase):
         bundle = json.loads(
             (pipeline.artifacts / "review-bundle.json").read_text(encoding="utf-8")
         )
-        for key in ("candidate_tree", "hidden_overlay_tree"):
+        for key in ("candidate_tree", "public_test_tree", "public_bug_tree"):
             self.assertEqual(checking[key], bundle[key])
             self.assertRegex(checking[key]["manifest_sha256"], r"^[0-9a-f]{64}$")
             self.assertGreater(checking[key]["file_count"], 0)
@@ -439,7 +463,7 @@ class PipelineTests(unittest.TestCase):
         decided = store.controller_decide(
             awaiting.workflow_id, self.config.instance_id, accept=True, review=review
         )
-        overlay = pipeline.work_attempt / "hidden-overlay" / "parser_test.go"
+        overlay = pipeline.work_attempt / "public-reproduction-tests" / "parser_test.go"
         overlay.write_text("package sample\n// drift after review\n", encoding="utf-8")
         publisher_called = False
 
@@ -449,7 +473,7 @@ class PipelineTests(unittest.TestCase):
             raise AssertionError("publisher must not run after hidden overlay drift")
 
         pipeline.publisher = publisher_must_not_run
-        with self.assertRaisesRegex(PipelineError, "发布前冻结隐藏验证树"):
+        with self.assertRaisesRegex(PipelineError, "发布前冻结公开复现测试树"):
             store.advance(decided.workflow_id, self.config.instance_id, pipeline.handle_stage)
         self.assertFalse(publisher_called)
 

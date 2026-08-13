@@ -1,8 +1,8 @@
 """Windows-native verification matrix for one frozen Go task.
 
-The module deliberately does not invoke WSL, Docker, a shell, or a database.  It
-validates the solver worktree with Git, overlays the frozen hidden validation
-files into a disposable copy, and delegates every real ``go test -count=2``
+The module deliberately does not invoke WSL, a shell, or a database.  It
+validates the solver worktree with Git, checks the frozen public reproduction
+files in a disposable copy, and delegates every real ``go test -count=2``
 execution to one :class:`FilesystemCopyRunner` instance.  Commands shared by
 multiple verification categories run once per tree and are mapped back to all
 of their categories in the receipt.
@@ -31,7 +31,7 @@ class VerificationError(RuntimeError):
 
 
 _PROTECTED_COMPONENTS = {"testdata", "fixture", "fixtures", "vendor"}
-_PROTECTED_MODULE_FILES = {"go.mod", "go.sum"}
+_PROTECTED_MODULE_FILES = {"go.mod", "go.sum", "dockerfile"}
 _CONTROL_CHARACTERS = re.compile(r"[\x00-\x1f\x7f]")
 
 
@@ -211,7 +211,7 @@ def _git_head_files(
     *,
     git_executable: Path | str | None,
 ) -> dict[str, bytes | None]:
-    """Read the neutral D versions of hidden paths from the candidate HEAD."""
+    """Read frozen public reproduction tests from the candidate HEAD."""
 
     git = _git_executable(git_executable)
     expected = {path.casefold(): path for path in paths}
@@ -247,7 +247,7 @@ def _git_head_files(
         if mode not in {"100644", "100755"} or object_type != "blob" or not re.fullmatch(
             r"[0-9a-f]{40,64}", object_id
         ):
-            raise VerificationError(f"D 中隐藏验证路径不是普通文件: {relative}")
+            raise VerificationError(f"D 中公开复现测试路径不是普通文件: {relative}")
         seen.add(key)
         result[expected[key]] = _run_git(
             git, candidate, ["cat-file", "blob", object_id]
@@ -260,7 +260,7 @@ def _protected_reason(relative: str, hidden_keys: set[str]) -> str | None:
     lower_parts = tuple(part.casefold() for part in path.parts)
     name = lower_parts[-1]
     if relative.casefold() in hidden_keys:
-        return "隐藏验证路径"
+        return "公开复现测试路径"
     if name.endswith("_test.go"):
         return "测试源码"
     if name in _PROTECTED_MODULE_FILES:
@@ -283,11 +283,11 @@ def inspect_candidate_changes(
     candidate = _real_directory(candidate_root, "candidate_root")
     _assert_regular_tree(candidate, ignore_git=True)
     normalized_hidden = tuple(
-        _normal_relative(path, "hidden path") for path in hidden_paths
+        _normal_relative(path, "public reproduction test path") for path in hidden_paths
     )
     hidden_keys = {path.casefold() for path in normalized_hidden}
     if len(hidden_keys) != len(normalized_hidden):
-        raise VerificationError("隐藏验证路径含 Windows 大小写重复")
+        raise VerificationError("公开复现测试路径含 Windows 大小写重复")
     changed = _git_changed_paths(candidate, git_executable=git_executable)
     if not changed:
         raise VerificationError("候选工作区没有任何实现变更")
@@ -296,11 +296,6 @@ def inspect_candidate_changes(
         normalized_hidden,
         git_executable=git_executable,
     )
-    existing_hidden_keys = {
-        path.casefold()
-        for path, content in hidden_baselines.items()
-        if content is not None
-    }
     forbidden: list[dict[str, str]] = []
     forbidden_keys: set[tuple[str, str]] = set()
 
@@ -311,12 +306,6 @@ def inspect_candidate_changes(
             forbidden_keys.add(key)
 
     for path in changed:
-        # A C-only delta may target a test file that already existed in D.  The
-        # solver may make ordinary, non-overlapping edits to that D file; the
-        # frozen delta is applied later in an isolated copy.  Newly added hidden
-        # paths remain fully protected.
-        if path.casefold() in existing_hidden_keys:
-            continue
         reason = _protected_reason(path, hidden_keys)
         if reason is not None:
             forbid(path, reason)
@@ -324,9 +313,9 @@ def inspect_candidate_changes(
     for path, baseline in hidden_baselines.items():
         target = candidate.joinpath(*PurePosixPath(path).parts)
         if baseline is None and target.exists():
-            forbid(path, "新增隐藏验证路径")
+            forbid(path, "新增公开复现测试路径")
         elif baseline is not None and not target.is_file():
-            forbid(path, "删除了 D 中已有的隐藏验证文件")
+            forbid(path, "删除了公开复现测试文件")
 
     if forbidden:
         detail = ", ".join(f"{item['path']}({item['reason']})" for item in forbidden)
@@ -342,10 +331,8 @@ def inspect_candidate_changes(
     return {
         "changed_paths": list(changed),
         "implementation_paths": implementation,
-        "existing_hidden_changes": [
-            path for path in changed if path.casefold() in existing_hidden_keys
-        ],
-        "hidden_path_baselines": [
+        "public_test_changes": [],
+        "public_test_baselines": [
             {
                 "path": path,
                 "status": "existing" if content is not None else "added",
@@ -374,7 +361,7 @@ def _command_classification(plan: VerificationPlan) -> OrderedDict[str, list[str
     return mapping
 
 
-def _copy_candidate_with_hidden_overlay(
+def _copy_candidate_with_public_tests(
     candidate: Path,
     overlay: Path,
     hidden_paths: Sequence[str],
@@ -399,28 +386,20 @@ def _copy_candidate_with_hidden_overlay(
         source = overlay.joinpath(*parts)
         target = destination.joinpath(*parts)
         if not source.is_file() or _is_link_or_reparse(source):
-            raise VerificationError(f"隐藏验证来源不是普通文件: {relative}")
+            raise VerificationError(f"公开复现测试来源不是普通文件: {relative}")
         fixed_content = source.read_bytes()
         baseline = hidden_baselines[relative]
-        if baseline is None:
-            if target.exists():
-                raise VerificationError(f"候选伪造了 C 新增的隐藏验证文件: {relative}")
-            base_status = "added"
-        else:
-            if not target.is_file() or _is_link_or_reparse(target):
-                raise VerificationError(f"候选删除了 D 中已有的隐藏验证文件: {relative}")
-            if baseline == fixed_content:
-                raise VerificationError(f"冻结的隐藏验证文件在 C 与 D 间没有变化: {relative}")
-            base_status = "existing"
-        target.parent.mkdir(parents=True, exist_ok=True)
-        target.write_bytes(fixed_content)
+        if baseline is None or baseline != fixed_content:
+            raise VerificationError(f"Task Agent 基线未包含冻结公开复现测试: {relative}")
+        if not target.is_file() or _is_link_or_reparse(target):
+            raise VerificationError(f"候选删除了公开复现测试文件: {relative}")
         if target.read_bytes() != fixed_content:
-            raise VerificationError(f"冻结隐藏验证文件未被原样注入: {relative}")
+            raise VerificationError(f"候选修改了公开复现测试: {relative}")
         details.append({
             "path": relative,
-            "operation": "replace_with_frozen_fix_file",
-            "base_status": base_status,
-            "candidate_test_changes_discarded": baseline is not None,
+            "operation": "preserve_public_reproduction_test",
+            "candidate_test_changes_discarded": False,
+            "visible_to_task_agent": True,
         })
     _assert_regular_tree(destination, ignore_git=False)
     return details
@@ -613,10 +592,10 @@ def run_candidate_verification(
     _assert_regular_tree(overlay, ignore_git=False)
     hidden_paths = tuple(
         _normal_relative(path, "expected_hidden_test_path")
-        for path in task.expected_hidden_test_paths
+        for path in task.public_reproduction_test_paths
     )
     if not hidden_paths:
-        raise VerificationError("任务缺少冻结隐藏验证路径")
+        raise VerificationError("任务缺少冻结公开复现测试路径")
 
     changes = inspect_candidate_changes(
         candidate,
@@ -627,11 +606,11 @@ def run_candidate_verification(
     matrix_root.mkdir(parents=True, exist_ok=True)
     matrix_root = _real_directory(matrix_root, "verification_root")
     if _paths_overlap(matrix_root, candidate) or _paths_overlap(matrix_root, overlay):
-        raise VerificationError("verification_root 不能与候选或隐藏验证树重叠")
+        raise VerificationError("verification_root 不能与候选或公开复现测试树重叠")
 
     with tempfile.TemporaryDirectory(prefix="candidate-overlay-", dir=matrix_root) as temporary:
         candidate_validation = Path(temporary) / "workspace"
-        overlay_details = _copy_candidate_with_hidden_overlay(
+        overlay_details = _copy_candidate_with_public_tests(
             candidate,
             overlay,
             hidden_paths,
@@ -661,7 +640,7 @@ def run_candidate_verification(
             for command, categories in classifications.items()
         ],
         "candidate_changes": changes,
-        "hidden_overlay": overlay_details,
+        "public_reproduction_tests": overlay_details,
         "calibration_receipt_sha256": calibration["receipt_sha256"],
         "before": calibration["before"],
         "model": model,

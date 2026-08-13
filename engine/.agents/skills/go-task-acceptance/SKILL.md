@@ -15,13 +15,13 @@ description: 约束 Windows v2 worker 在一次轨迹语义决定后自动完成
 
 1. 绑定冻结 assignment、Windows compatibility、C/D、题面、唯一 CLI claim、原始 session、
    patch、客观轨迹事实摘要、语义 decision 与全部阶段收据。
-2. 确认候选包含相关产品源码变更；D 中已有测试和 `testdata` 可作必要修改，但独立验证与
-   发布对 C 修改的同路径使用冻结 C 版本覆盖。C 新增 hidden 不得由候选伪造或删除。
+2. 确认候选包含相关产品源码变更，且没有修改、新增或删除公开测试、`testdata`、fixture、
+   依赖锁定文件或 Dockerfile。
 3. 复用校准收据并验证候选。目标、单元、存在的集成入口和回归均真实运行 2 次；每条命令
    一次 `go test -json -count=2`，并发题可加 `-race`。
-4. 仅当控制器语义 accept、原始轨迹客观绑定成立且独立候选验收/真实测试全部通过时，构造
-   洁净公开树、创建新分支并远端回读；否则由状态机封存，不能进入交付。
-5. 从真实证据追加十八字段，逐字节复制唯一 session 原始 JSONL，并核验工作簿与轨迹哈希。
+4. 仅当控制器语义 accept、原始轨迹绑定、候选测试和 Docker 绿灯全部成立时，发布缺陷态
+   `D + 公开复现测试 + Dockerfile`，创建新分支并远端回读；候选修复不得进入公开仓库。
+5. 从真实证据追加十八字段，复制 Dockerfile 附件和唯一 session 原始 JSONL，并核验三者哈希。
 6. 发布和交付收据完整后，清理本实例当前题的源码、构建产物和临时目录；随后 worker 选择
    assignment 中下一题。
 

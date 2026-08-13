@@ -22,8 +22,9 @@
 - 四套实例独立部署、独立 assignment 和交付；同仓库只分给一个实例。
 - 本实例完整冻结 assignment 是唯一生产边界；delivered 达到某个数量不会提前停止，只有全部题目
   进入终态才报告 `assignment_exhausted`。
-- C 是真实修复，D 是 C 的唯一父；D 原测试保留，C 测试差分独立注入。
-- 热路径是 `preparing -> solver_execute -> calibrating -> checking`；真实 D/C 两次校准仍在候选检查前完成。
+- C 是真实修复，D 是 C 的唯一父；C 测试差分作为公开复现测试写入 D、C 和候选工作树。
+- Task Agent 从开始就能查看公开复现测试和根 Dockerfile，但测试、`testdata`、依赖与 Dockerfile 都是保护路径。
+- 热路径是 `preparing -> calibrating -> solver_execute -> checking`；D 红/C 绿和 Docker 校准必须在唯一 CLI 前完成。
 - 同一实例在 `cache/repositories` 复用仓库 bare mirror，后续同仓库题只刷新冻结 C/D。
 - 每个 run 一条题面、一次 CLI、一个新 session、一个 turn；原始轨迹逐字节交付。
 - Task Agent 的 `CODEX_HOME`、`USERPROFILE`、`HOME`、`APPDATA` 和 `LOCALAPPDATA` 必须绑定实例专属 `cli-profile`；不继承控制器 session、Skills、插件或配置，轨迹发现共享 profile/Skills 即失败关闭。
@@ -32,4 +33,5 @@
 - 每条目标、单元、集成和回归命令真实运行 2 次，交付只写实际 2/2 证据。
 - 脚本处理客观状态与验收；控制器处理候选/题面语义、attention 轨迹判断和周期维护总结。
 - 轨迹审查按工具调用效率与思考效率分别评分；两项均为 4–5 才可接受。
-- 接受后 worker 自动完成新分支发布、远端回读、十八字段、轨迹复制和清理。
+- 接受后 worker 发布缺陷态 `D + 公开复现测试 + Dockerfile`，候选修复只作内部验收。
+- 正式目录包含累计十八字段工作簿、每题 Dockerfile 附件和逐字节原始轨迹。
